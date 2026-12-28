@@ -157,21 +157,10 @@ pub struct WishEstimate {
     pub used_all_rank_1: bool,
 }
 
-fn format_bound(value: f64, is_certain: bool) -> String {
-    if is_certain && value >= 100.0 {
-        return "100".to_string();
-    }
-    if value <= 0.0 {
-        return "0".to_string();
-    }
-    if value < 5.0 {
-        return "<5".to_string();
-    }
-    if value > 95.0 {
-        return ">95".to_string();
-    }
-    let rounded = ((value / 5.0).round() * 5.0) as i32;
-    rounded.to_string()
+/// Rounds to the nearest 5 and keeps uncertain values within 5..=95, so the display
+/// never claims a flat 0% or 100% for an outcome that is only assumed.
+fn round_bound(value: f64) -> i32 {
+    ((value / 5.0).round() * 5.0).clamp(5.0, 95.0) as i32
 }
 
 impl WishEstimate {
@@ -188,14 +177,13 @@ impl WishEstimate {
     pub fn format_range(self) -> String {
         let label = self.label();
         if self.is_certain {
-            return format!("{label} 100%");
+            return format!("{label} {:.0}%", self.max);
         }
-        let low = format_bound(self.min, false);
-        let high = format_bound(self.max, false);
-        if low == high {
-            format!("{label} {low}%")
-        } else {
-            format!("{label} {low}-{high}%")
+        match (round_bound(self.min), round_bound(self.max)) {
+            (_, 5) => format!("{label} ≤5%"),
+            (95, _) => format!("{label} ≥95%"),
+            (low, high) if low == high => format!("{label} {low}%"),
+            (low, high) => format!("{label} {low}-{high}%"),
         }
     }
 }
@@ -364,7 +352,7 @@ pub fn estimate_wish_probability(
             return WishEstimate {
                 min: 0.0,
                 max: 0.0,
-                is_certain: false,
+                is_certain: true,
                 used_all_rank_1: false,
             };
         }
@@ -1342,7 +1330,7 @@ mod tests {
         let high_rank = estimate_wish_probability(60, Capacity::Limited(50), 7, (0.0, 1.0));
         assert_eq!(high_rank.min, 0.0);
         assert_eq!(high_rank.max, 0.0);
-        assert_eq!(high_rank.format_range(), "機會低 0%");
+        assert_eq!(high_rank.format_range(), "機會低 ≤5%");
         let cap_zero = estimate_wish_probability(0, Capacity::LimitedZero, 1, (0.0, 0.0));
         assert_eq!(cap_zero.format_range(), "機會低 0%");
         // Zero tie probability with ahead = 0.0 must return 100 without NaN.
@@ -1540,7 +1528,7 @@ mod tests {
         };
 
         assert_eq!(fmt(100.0, 100.0, true), "有把握 100%");
-        assert_eq!(fmt(96.0, 99.8, false), "有把握 >95%");
+        assert_eq!(fmt(96.0, 99.8, false), "有把握 ≥95%");
         assert_eq!(fmt(70.0, 92.4, false), "有把握 70-90%");
         // Unrounded classification: 69.9 is 不確定 even though it rounds to 70.
         assert_eq!(fmt(69.9, 80.0, false), "不確定 70-80%");
@@ -1548,9 +1536,10 @@ mod tests {
         // Unrounded classification: 30.1 is 不確定 even though it rounds to 30.
         assert_eq!(fmt(10.0, 30.1, false), "不確定 10-30%");
         assert_eq!(fmt(10.0, 30.0, false), "機會低 10-30%");
-        assert_eq!(fmt(0.09, 4.9, false), "機會低 <5%");
-        assert_eq!(fmt(0.0, 2.0, false), "機會低 0-<5%");
-        assert_eq!(fmt(0.0, 0.0, false), "機會低 0%");
+        assert_eq!(fmt(0.09, 4.9, false), "機會低 ≤5%");
+        assert_eq!(fmt(0.0, 2.0, false), "機會低 ≤5%");
+        assert_eq!(fmt(0.0, 100.0, false), "不確定 5-95%");
+        assert_eq!(fmt(0.0, 0.0, false), "機會低 ≤5%");
     }
 
     #[test]
