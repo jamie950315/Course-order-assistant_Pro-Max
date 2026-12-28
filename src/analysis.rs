@@ -133,61 +133,6 @@ pub fn compute_simple_rates(student_count: i32, capacity: Capacity) -> (f32, f32
     }
 }
 
-const UNIFORM_6_WEIGHTS: &[f64] = &[1.0, 1.0, 1.0, 1.0, 1.0, 1.0];
-const UNIFORM_4_WEIGHTS: &[f64] = &[1.0, 1.0, 1.0, 1.0];
-const FRONT_LOADED_WEIGHTS: &[f64] = &[4.0, 3.0, 2.0, 1.0, 1.0, 1.0];
-const ALL_RANK_1_WEIGHTS: &[f64] = &[1.0];
-
-/// Applicants-to-capacity ratio at which the worst-case all-rank-1 scenario is added.
-const CONTESTED_RATIO_THRESHOLD: i32 = 2;
-
-/// Assumed shares of same-rank rivals who won their own immediately preceding wish.
-const RIVAL_PREV_WIN_SHARES: &[f64] = &[0.3, 0.7];
-
-/// Confidence label boundaries evaluated against unrounded percentage values.
-const HIGH_CONFIDENCE_MIN_PERCENT: f64 = 70.0;
-const LOW_CONFIDENCE_MAX_PERCENT: f64 = 30.0;
-
-/// Deterministic wish-order win probability interval across rival-rank assumptions.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct WishEstimate {
-    pub min: f64,
-    pub max: f64,
-    pub is_certain: bool,
-    pub used_all_rank_1: bool,
-}
-
-/// Rounds to the nearest 5 and keeps uncertain values within 5..=95, so the display
-/// never claims a flat 0% or 100% for an outcome that is only assumed.
-fn round_bound(value: f64) -> i32 {
-    ((value / 5.0).round() * 5.0).clamp(5.0, 95.0) as i32
-}
-
-impl WishEstimate {
-    pub fn label(self) -> &'static str {
-        if self.min >= HIGH_CONFIDENCE_MIN_PERCENT {
-            "有把握"
-        } else if self.max <= LOW_CONFIDENCE_MAX_PERCENT {
-            "機會低"
-        } else {
-            "不確定"
-        }
-    }
-
-    pub fn format_range(self) -> String {
-        let label = self.label();
-        if self.is_certain {
-            return format!("{label} {:.0}%", self.max);
-        }
-        match (round_bound(self.min), round_bound(self.max)) {
-            (_, 5) => format!("{label} ≤5%"),
-            (95, _) => format!("{label} ≥95%"),
-            (low, high) if low == high => format!("{label} {low}%"),
-            (low, high) => format!("{label} {low}-{high}%"),
-        }
-    }
-}
-
 fn log_binom_pmf(ln_fact: &[f64], m: usize, k: usize, p: f64) -> f64 {
     if k > m {
         return f64::NEG_INFINITY;
@@ -273,189 +218,6 @@ pub fn binomial_win_probability(
     }
 }
 
-/// Conditional win probability (0..=100) for a single rival-rank distribution, rank,
-/// rival preceding-win share `q` (ignored at rank 1), and whether the user won the
-/// immediately preceding wish.
-pub fn wish_scenario_with_penalty(
-    student_count: i32,
-    capacity: Capacity,
-    rank: usize,
-    weights: &[f64],
-    rival_prev_win_share: f64,
-    won_previous: bool,
-) -> f64 {
-    if rank == 0 || weights.is_empty() {
-        return match capacity {
-            Capacity::Unlimited => 100.0,
-            Capacity::Limited(c) if student_count <= c => 100.0,
-            _ => 0.0,
-        };
-    }
-
-    let total_w: f64 = weights.iter().sum();
-    if total_w <= 0.0 || !total_w.is_finite() {
-        return 0.0;
-    }
-
-    let pl: f64 = weights.iter().take(rank - 1).sum::<f64>() / total_w;
-    let pe: f64 = weights.get(rank - 1).copied().unwrap_or(0.0) / total_w;
-
-    if rank == 1 {
-        binomial_win_probability(student_count, capacity, 0.0, pe)
-    } else {
-        let q = rival_prev_win_share.clamp(0.0, 1.0);
-        if won_previous {
-            binomial_win_probability(student_count, capacity, pl + pe * (1.0 - q), pe * q)
-        } else {
-            binomial_win_probability(student_count, capacity, pl, pe * (1.0 - q))
-        }
-    }
-}
-
-/// Evaluates whether a course is contested enough to include the all-rank-1 scenario.
-pub fn is_contested_course(student_count: i32, capacity: Capacity) -> bool {
-    match capacity {
-        Capacity::Limited(cap) => {
-            (student_count as i64) >= (CONTESTED_RATIO_THRESHOLD as i64) * (cap as i64)
-        }
-        Capacity::Unlimited | Capacity::LimitedZero => false,
-    }
-}
-
-/// Deterministic wish-order estimate over all applicable scenarios, `q` in {0.3, 0.7},
-/// and the preceding-wish win probability interval `[lo, hi]` (linear endpoints).
-pub fn estimate_wish_probability(
-    student_count: i32,
-    capacity: Capacity,
-    rank: usize,
-    prev_win_interval: (f64, f64),
-) -> WishEstimate {
-    let used_all_rank_1 = is_contested_course(student_count, capacity);
-    match capacity {
-        Capacity::Unlimited => {
-            return WishEstimate {
-                min: 100.0,
-                max: 100.0,
-                is_certain: true,
-                used_all_rank_1: false,
-            };
-        }
-        Capacity::Limited(cap) if student_count <= cap => {
-            return WishEstimate {
-                min: 100.0,
-                max: 100.0,
-                is_certain: true,
-                used_all_rank_1: false,
-            };
-        }
-        Capacity::LimitedZero => {
-            return WishEstimate {
-                min: 0.0,
-                max: 0.0,
-                is_certain: true,
-                used_all_rank_1: false,
-            };
-        }
-        Capacity::Limited(_) => {}
-    }
-
-    let mut scenarios = vec![UNIFORM_6_WEIGHTS, UNIFORM_4_WEIGHTS, FRONT_LOADED_WEIGHTS];
-    if used_all_rank_1 {
-        scenarios.push(ALL_RANK_1_WEIGHTS);
-    }
-
-    let lo_p = prev_win_interval.0.clamp(0.0, 1.0);
-    let hi_p = prev_win_interval.1.clamp(lo_p, 1.0);
-
-    let mut min_val = f64::INFINITY;
-    let mut max_val = f64::NEG_INFINITY;
-
-    for weights in scenarios {
-        if rank == 1 {
-            let p = wish_scenario_with_penalty(student_count, capacity, rank, weights, 0.0, false);
-            min_val = min_val.min(p);
-            max_val = max_val.max(p);
-        } else {
-            for &q in RIVAL_PREV_WIN_SHARES {
-                let p_not =
-                    wish_scenario_with_penalty(student_count, capacity, rank, weights, q, false);
-                let p_won =
-                    wish_scenario_with_penalty(student_count, capacity, rank, weights, q, true);
-                for p_prev in [lo_p, hi_p] {
-                    let combined = (p_prev * p_won + (1.0 - p_prev) * p_not).clamp(0.0, 100.0);
-                    min_val = min_val.min(combined);
-                    max_val = max_val.max(combined);
-                }
-            }
-        }
-    }
-
-    WishEstimate {
-        min: min_val,
-        max: max_val,
-        is_certain: false,
-        used_all_rank_1,
-    }
-}
-
-fn courses_conflict(a: &Course, b: &Course) -> bool {
-    let pa: HashSet<String> = parse_periods(&a.node).into_iter().collect();
-    if pa.is_empty() {
-        return false;
-    }
-    parse_periods(&b.node).into_iter().any(|p| pa.contains(&p))
-}
-
-/// Computes the `[lo, hi]` interval for whether the user won the immediately preceding wish.
-pub fn preceding_win_interval(
-    current: &WishEntry,
-    current_course: &Course,
-    prev: Option<&WishEntry>,
-    prev_estimate: Option<WishEstimate>,
-    earlier_wishes: &[WishEntry],
-    pre_assigned: &[PreAssignedEntry],
-    courses: &HashMap<String, &Course>,
-) -> (f64, f64) {
-    if current.rank <= 1 {
-        return (0.0, 0.0);
-    }
-    let Some(prev) = prev else {
-        return (0.0, 1.0);
-    };
-    if prev.rank + 1 != current.rank {
-        return (0.0, 1.0);
-    }
-    let (Some(prev_course), Some(prev_est)) = (courses.get(&prev.course_id), prev_estimate) else {
-        // Preceding course lookup failed.
-        return (0.0, 1.0);
-    };
-    if courses_conflict(prev_course, current_course) {
-        // If the preceding course had been won, this wish would be skipped.
-        return (0.0, 0.0);
-    }
-
-    let (mut lo, hi) = (
-        (prev_est.min / 100.0).clamp(0.0, 1.0),
-        (prev_est.max / 100.0).clamp(0.0, 1.0),
-    );
-
-    let conflicts_earlier = earlier_wishes.iter().any(|w| {
-        courses
-            .get(&w.course_id)
-            .is_some_and(|c| courses_conflict(prev_course, c))
-    });
-    let conflicts_pre = pre_assigned.iter().any(|p| {
-        courses
-            .get(&p.course_id)
-            .is_some_and(|c| courses_conflict(prev_course, c))
-    });
-    if conflicts_earlier || conflicts_pre {
-        lo = 0.0;
-    }
-
-    (lo, hi)
-}
-
 /// Apply a matching PE per-department limit so applicant count, capacity,
 /// display string, and derived rates all reflect the department quota.
 pub fn apply_department_limit(
@@ -473,7 +235,7 @@ pub fn apply_department_limit(
     Ok(())
 }
 
-/// Wish-order course row for tabled display.
+/// Wish-order course row for the add/drop phase table (no simulation estimate columns).
 #[derive(Tabled)]
 pub struct WishCourseRow {
     #[tabled(rename = "志願")]
@@ -492,13 +254,10 @@ pub struct WishCourseRow {
     pub student_limit: String,
     #[tabled(rename = "比例機率(%)")]
     pub success_rate: String,
-    #[tabled(rename = "志願序估計")]
-    pub wish_estimate: String,
 }
 
 impl WishCourseRow {
-    pub fn from_course(rank: usize, course: &Course, estimate: Option<WishEstimate>) -> Self {
-        let wish_estimate = estimate.map(WishEstimate::format_range).unwrap_or_default();
+    pub fn from_course(rank: usize, course: &Course) -> Self {
         let node = if course.node.trim().is_empty() {
             "-".to_string()
         } else {
@@ -518,7 +277,6 @@ impl WishCourseRow {
             student_count: course.student_count.to_string(),
             student_limit: course.student_limit.clone(),
             success_rate: format!("{}", course.success_rate),
-            wish_estimate,
         }
     }
 
@@ -538,55 +296,22 @@ impl WishCourseRow {
             student_count: "-".to_string(),
             student_limit: "-".to_string(),
             success_rate: "-".to_string(),
-            wish_estimate: "-".to_string(),
         }
     }
 }
 
-/// Build wish-order table rows sequentially so each row can use the preceding row's estimate.
-pub fn build_wish_rows(
+/// Build wish-order table rows for the add/drop phase.
+pub fn build_wish_rows_no_estimate(
     wishes: &[WishEntry],
-    pre_assigned: &[PreAssignedEntry],
     courses: &HashMap<String, &Course>,
-    show_estimate: bool,
 ) -> Vec<WishCourseRow> {
-    let mut rows = Vec::with_capacity(wishes.len());
-    let mut prev_estimate: Option<WishEstimate> = None;
-
-    for (i, wish) in wishes.iter().enumerate() {
-        let Some(course) = courses.get(&wish.course_id) else {
-            rows.push(WishCourseRow::failed(wish));
-            prev_estimate = None;
-            continue;
-        };
-
-        let estimate = if show_estimate {
-            let prev = if i > 0 { Some(&wishes[i - 1]) } else { None };
-            let earlier = if i > 1 { &wishes[..i - 1] } else { &[] };
-            let prev_interval = preceding_win_interval(
-                wish,
-                course,
-                prev,
-                prev_estimate,
-                earlier,
-                pre_assigned,
-                courses,
-            );
-            Some(estimate_wish_probability(
-                course.student_count,
-                course.capacity,
-                wish.rank,
-                prev_interval,
-            ))
-        } else {
-            None
-        };
-
-        rows.push(WishCourseRow::from_course(wish.rank, course, estimate));
-        prev_estimate = estimate;
-    }
-
-    rows
+    wishes
+        .iter()
+        .map(|wish| match courses.get(&wish.course_id) {
+            Some(course) => WishCourseRow::from_course(wish.rank, course),
+            None => WishCourseRow::failed(wish),
+        })
+        .collect()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -871,59 +596,6 @@ pub fn find_conflicts(
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct OrderAdviceItem {
-    pub rank: usize,
-    pub course_id: String,
-    pub course_name: String,
-    pub ahead_of_ranks: Vec<usize>,
-}
-
-/// Advise when a certain course (unlimited or count <= capacity) sits ahead of an oversubscribed one.
-pub fn find_order_advice(
-    wishes: &[WishEntry],
-    courses: &HashMap<String, &Course>,
-) -> Vec<OrderAdviceItem> {
-    let oversubscribed: Vec<usize> = wishes
-        .iter()
-        .filter_map(|w| {
-            let course = courses.get(&w.course_id)?;
-            course
-                .capacity
-                .is_oversubscribed(course.student_count)
-                .then_some(w.rank)
-        })
-        .collect();
-
-    if oversubscribed.is_empty() {
-        return Vec::new();
-    }
-
-    let mut advice = Vec::new();
-    for wish in wishes {
-        let Some(course) = courses.get(&wish.course_id) else {
-            continue;
-        };
-        if !course.capacity.is_certain(course.student_count) {
-            continue;
-        }
-        let ahead_of_ranks: Vec<usize> = oversubscribed
-            .iter()
-            .copied()
-            .filter(|&r| r > wish.rank)
-            .collect();
-        if !ahead_of_ranks.is_empty() {
-            advice.push(OrderAdviceItem {
-                rank: wish.rank,
-                course_id: wish.course_id.clone(),
-                course_name: course.course_name.clone(),
-                ahead_of_ranks,
-            });
-        }
-    }
-    advice
-}
-
-#[derive(Clone, Debug, PartialEq)]
 pub struct CreditSummary {
     pub pre_assigned_credits: f64,
     pub wish_credits: f64,
@@ -933,7 +605,7 @@ pub struct CreditSummary {
     pub unparseable_credits: Vec<String>,
 }
 
-fn parse_credit(raw: &str) -> Option<f64> {
+pub fn parse_credit(raw: &str) -> Option<f64> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
@@ -1015,15 +687,23 @@ pub fn compute_best_case_credits(
 }
 
 /// Credit limit warning for 四技 一/二/三年級 only; returns `None` when inapplicable or within 16..=25.
-pub fn credit_limit_note(total_credits: f64, identity: Option<&StudentIdentity>) -> Option<String> {
-    let identity = identity?;
+pub fn is_four_year_student(identity: Option<&StudentIdentity>) -> bool {
+    identity.is_some_and(|id| id.program_type.trim() == "四技")
+}
+
+pub fn is_four_year_1_to_3(identity: Option<&StudentIdentity>) -> bool {
+    let Some(identity) = identity else {
+        return false;
+    };
     if identity.program_type.trim() != "四技" {
-        return None;
+        return false;
     }
     let grade = identity.grade.trim();
-    let is_year_1_to_3 = (grade.contains('一') || grade.contains('二') || grade.contains('三'))
-        && !grade.contains('四');
-    if !is_year_1_to_3 {
+    (grade.contains('一') || grade.contains('二') || grade.contains('三')) && !grade.contains('四')
+}
+
+pub fn credit_limit_note(total_credits: f64, identity: Option<&StudentIdentity>) -> Option<String> {
+    if !is_four_year_1_to_3(identity) {
         return None;
     }
 
@@ -1269,281 +949,7 @@ mod tests {
     }
 
     #[test]
-    fn wish_estimate_matches_reference_values_and_edge_cases() {
-        // Rank 1 has no penalty; check unpenalized reference scenarios and 2x threshold.
-        let r1_cases = [
-            (301, 40, [79.46, 53.16, 39.87]),
-            (302, 40, [79.21, 52.98, 39.74]),
-        ];
-        for (count, cap, expected) in r1_cases {
-            let u6 = wish_scenario_with_penalty(
-                count,
-                Capacity::Limited(cap),
-                1,
-                UNIFORM_6_WEIGHTS,
-                0.0,
-                false,
-            );
-            let u4 = wish_scenario_with_penalty(
-                count,
-                Capacity::Limited(cap),
-                1,
-                UNIFORM_4_WEIGHTS,
-                0.0,
-                false,
-            );
-            let front = wish_scenario_with_penalty(
-                count,
-                Capacity::Limited(cap),
-                1,
-                FRONT_LOADED_WEIGHTS,
-                0.0,
-                false,
-            );
-            assert!((u6 - expected[0]).abs() <= 0.5, "u6={u6}");
-            assert!((u4 - expected[1]).abs() <= 0.5, "u4={u4}");
-            assert!((front - expected[2]).abs() <= 0.5, "front={front}");
-        }
-
-        // Contested course (302 >= 2 * 40) includes all-rank-1 lower bound: 40 / 302 = 13.245%.
-        let contested = estimate_wish_probability(302, Capacity::Limited(40), 1, (0.0, 0.0));
-        assert!(contested.used_all_rank_1);
-        assert!((contested.min - (40.0 / 302.0 * 100.0)).abs() < 1e-6);
-        assert_eq!(contested.format_range(), "不確定 15-80%");
-
-        // Just under the 2x threshold (79 < 80) must NOT include the fourth scenario.
-        assert!(is_contested_course(80, Capacity::Limited(40)));
-        assert!(!is_contested_course(79, Capacity::Limited(40)));
-        let under_2x = estimate_wish_probability(79, Capacity::Limited(40), 1, (0.0, 0.0));
-        assert!(!under_2x.used_all_rank_1);
-        let under_2x_r2 = estimate_wish_probability(79, Capacity::Limited(40), 2, (0.0, 1.0));
-        assert!(!under_2x_r2.used_all_rank_1);
-        assert!(under_2x_r2.min > 0.0);
-
-        // Edge cases: count 0, count 1, unlimited, rank > 6, finite zero capacity, zero tie.
-        let zero = estimate_wish_probability(0, Capacity::Limited(10), 1, (0.0, 0.0));
-        assert_eq!(zero.format_range(), "有把握 100%");
-        let one = estimate_wish_probability(1, Capacity::Limited(10), 5, (0.0, 1.0));
-        assert_eq!(one.format_range(), "有把握 100%");
-        let unlimited = estimate_wish_probability(500, Capacity::Unlimited, 10, (1.0, 1.0));
-        assert_eq!(unlimited.format_range(), "有把握 100%");
-        let high_rank = estimate_wish_probability(60, Capacity::Limited(50), 7, (0.0, 1.0));
-        assert_eq!(high_rank.min, 0.0);
-        assert_eq!(high_rank.max, 0.0);
-        assert_eq!(high_rank.format_range(), "機會低 ≤5%");
-        let cap_zero = estimate_wish_probability(0, Capacity::LimitedZero, 1, (0.0, 0.0));
-        assert_eq!(cap_zero.format_range(), "機會低 0%");
-        // Zero tie probability with ahead = 0.0 must return 100 without NaN.
-        assert_eq!(
-            binomial_win_probability(10, Capacity::Limited(5), 0.0, 0.0),
-            100.0
-        );
-        // Ahead = 1.0 with zero tie must return 0 without NaN.
-        assert_eq!(
-            binomial_win_probability(10, Capacity::Limited(5), 1.0, 0.0),
-            0.0
-        );
-    }
-
-    #[test]
-    fn penalty_lowers_win_probability_and_matches_exact_enumeration() {
-        // Having won the previous wish is strictly worse at rank 2 for an oversubscribed course.
-        let p_not =
-            wish_scenario_with_penalty(65, Capacity::Limited(30), 2, UNIFORM_4_WEIGHTS, 0.3, false);
-        let p_won =
-            wish_scenario_with_penalty(65, Capacity::Limited(30), 2, UNIFORM_4_WEIGHTS, 0.3, true);
-        assert!(p_won < p_not, "expected p_won ({p_won}) < p_not ({p_not})");
-
-        // Independent exact enumeration for small n = 4 (count = 5, cap = 2, rank = 2).
-        let count = 5;
-        let cap = 2;
-        let weights = UNIFORM_4_WEIGHTS; // pl = 0.25, pe = 0.25, p_behind = 0.50
-        let q = 0.3_f64;
-        let pl = 0.25_f64;
-        let pe = 0.25_f64;
-
-        let exact = |p_ahead: f64, p_tie: f64| -> f64 {
-            let p_behind = 1.0 - p_ahead - p_tie;
-            let n = (count - 1) as usize;
-            let mut total = 0.0;
-            // Enumerate all 3^n assignments: 0 = ahead, 1 = tie, 2 = behind.
-            for mask in 0..3_usize.pow(n as u32) {
-                let mut x = mask;
-                let mut ahead = 0_i32;
-                let mut tie = 0_i32;
-                let mut prob = 1.0;
-                for _ in 0..n {
-                    match x % 3 {
-                        0 => {
-                            ahead += 1;
-                            prob *= p_ahead;
-                        }
-                        1 => {
-                            tie += 1;
-                            prob *= p_tie;
-                        }
-                        _ => {
-                            prob *= p_behind;
-                        }
-                    }
-                    x /= 3;
-                }
-                let win = if ahead < cap {
-                    ((cap - ahead) as f64 / (tie + 1) as f64).min(1.0)
-                } else {
-                    0.0
-                };
-                total += prob * win;
-            }
-            total * 100.0
-        };
-
-        let expected_not = exact(pl, pe * (1.0 - q));
-        let expected_won = exact(pl + pe * (1.0 - q), pe * q);
-        let got_not =
-            wish_scenario_with_penalty(count, Capacity::Limited(cap), 2, weights, q, false);
-        let got_won =
-            wish_scenario_with_penalty(count, Capacity::Limited(cap), 2, weights, q, true);
-
-        assert!(
-            (got_not - expected_not).abs() < 1e-9,
-            "got_not={got_not} expected={expected_not}"
-        );
-        assert!(
-            (got_won - expected_won).abs() < 1e-9,
-            "got_won={got_won} expected={expected_won}"
-        );
-        assert!(got_won < got_not);
-    }
-
-    #[test]
-    fn preceding_win_interval_rules_and_sequential_rows() {
-        let c_pre = make_course("CS1001301", "預排課", 30, Capacity::Limited(40), "M1", "3");
-        let c_w1_unlim = make_course("GE1001301", "不限課", 20, Capacity::Unlimited, "T1", "2");
-        let c_w1_conflict_pre =
-            make_course("GE1002301", "撞預排", 20, Capacity::Unlimited, "M1", "2");
-        let c_w2 = make_course("EE2002301", "超額課", 60, Capacity::Limited(40), "W3", "3");
-        let c_w2_conflict_w1 = make_course(
-            "EE2003301",
-            "撞志願一",
-            60,
-            Capacity::Limited(40),
-            "T1",
-            "3",
-        );
-
-        let pre = vec![PreAssignedEntry {
-            course_id: "CS1001301".to_string(),
-            name: "預排課".to_string(),
-        }];
-        let w1 = WishEntry {
-            rank: 1,
-            course_id: "GE1001301".to_string(),
-            name: "不限課".to_string(),
-        };
-        let w1_pre_conflict = WishEntry {
-            rank: 1,
-            course_id: "GE1002301".to_string(),
-            name: "撞預排".to_string(),
-        };
-        let w1_missing = WishEntry {
-            rank: 1,
-            course_id: "GE9999301".to_string(),
-            name: "缺課".to_string(),
-        };
-        let w2 = WishEntry {
-            rank: 2,
-            course_id: "EE2002301".to_string(),
-            name: "超額課".to_string(),
-        };
-        let w2_conflict = WishEntry {
-            rank: 2,
-            course_id: "EE2003301".to_string(),
-            name: "撞志願一".to_string(),
-        };
-
-        let mut map = HashMap::new();
-        map.insert("CS1001301".to_string(), &c_pre);
-        map.insert("GE1001301".to_string(), &c_w1_unlim);
-        map.insert("GE1002301".to_string(), &c_w1_conflict_pre);
-        map.insert("EE2002301".to_string(), &c_w2);
-        map.insert("EE2003301".to_string(), &c_w2_conflict_w1);
-
-        let est_certain = estimate_wish_probability(20, Capacity::Unlimited, 1, (0.0, 0.0));
-
-        // Unlimited preceding wish with no conflict -> [1, 1].
-        assert_eq!(
-            preceding_win_interval(&w2, &c_w2, Some(&w1), Some(est_certain), &[], &pre, &map),
-            (1.0, 1.0)
-        );
-        // Preceding wish conflicts with current -> [0, 0].
-        assert_eq!(
-            preceding_win_interval(
-                &w2_conflict,
-                &c_w2_conflict_w1,
-                Some(&w1),
-                Some(est_certain),
-                &[],
-                &pre,
-                &map
-            ),
-            (0.0, 0.0)
-        );
-        // Preceding wish lookup failed -> [0, 1].
-        assert_eq!(
-            preceding_win_interval(&w2, &c_w2, Some(&w1_missing), None, &[], &pre, &map),
-            (0.0, 1.0)
-        );
-        // Preceding wish conflicts with pre-assigned course -> lo = 0, hi preserved.
-        assert_eq!(
-            preceding_win_interval(
-                &w2,
-                &c_w2,
-                Some(&w1_pre_conflict),
-                Some(est_certain),
-                &[],
-                &pre,
-                &map
-            ),
-            (0.0, 1.0)
-        );
-
-        // build_wish_rows runs sequentially and keeps failed lookup row.
-        let rows = build_wish_rows(&[w1, w2_conflict], &pre, &map, true);
-        assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0].wish_estimate, "有把握 100%");
-        assert!(!rows[1].wish_estimate.is_empty());
-    }
-
-    #[test]
-    fn estimate_label_boundaries_and_rounding() {
-        let fmt = |min: f64, max: f64, is_certain: bool| {
-            WishEstimate {
-                min,
-                max,
-                is_certain,
-                used_all_rank_1: false,
-            }
-            .format_range()
-        };
-
-        assert_eq!(fmt(100.0, 100.0, true), "有把握 100%");
-        assert_eq!(fmt(96.0, 99.8, false), "有把握 ≥95%");
-        assert_eq!(fmt(70.0, 92.4, false), "有把握 70-90%");
-        // Unrounded classification: 69.9 is 不確定 even though it rounds to 70.
-        assert_eq!(fmt(69.9, 80.0, false), "不確定 70-80%");
-        assert_eq!(fmt(13.25, 79.21, false), "不確定 15-80%");
-        // Unrounded classification: 30.1 is 不確定 even though it rounds to 30.
-        assert_eq!(fmt(10.0, 30.1, false), "不確定 10-30%");
-        assert_eq!(fmt(10.0, 30.0, false), "機會低 10-30%");
-        assert_eq!(fmt(0.09, 4.9, false), "機會低 ≤5%");
-        assert_eq!(fmt(0.0, 2.0, false), "機會低 ≤5%");
-        assert_eq!(fmt(0.0, 100.0, false), "不確定 5-95%");
-        assert_eq!(fmt(0.0, 0.0, false), "機會低 ≤5%");
-    }
-
-    #[test]
-    fn conflicts_credits_and_advice() {
+    fn conflicts_and_credit_limits() {
         let pre = vec![PreAssignedEntry {
             course_id: "CS1001301".to_string(),
             name: "必修甲".to_string(),
@@ -1640,13 +1046,6 @@ mod tests {
         };
         assert!(credit_limit_note(8.0, Some(&senior)).is_none());
         assert!(credit_limit_note(8.0, None).is_none());
-
-        let advice = find_order_advice(&wishes, &map);
-        assert_eq!(advice.len(), 2);
-        assert_eq!(advice[0].rank, 1);
-        assert_eq!(advice[0].ahead_of_ranks, vec![3]);
-        assert_eq!(advice[1].rank, 2);
-        assert_eq!(advice[1].ahead_of_ranks, vec![3]);
     }
 
     #[test]
@@ -1715,9 +1114,8 @@ mod tests {
         assert!(!course.capacity.is_certain(course.student_count));
         assert!(course.capacity.is_oversubscribed(course.student_count));
 
-        let estimate =
-            estimate_wish_probability(course.student_count, course.capacity, 3, (0.0, 1.0));
-        assert!(estimate.max < 100.0);
+        let prob = binomial_win_probability(course.student_count, course.capacity, 0.2, 0.3);
+        assert!(prob < 100.0);
     }
 
     #[test]
@@ -1734,7 +1132,6 @@ mod tests {
         assert_eq!(row.student_count, "-");
         assert_eq!(row.student_limit, "-");
         assert_eq!(row.success_rate, "-");
-        assert_eq!(row.wish_estimate, "-");
 
         let unnamed = WishEntry {
             rank: 3,

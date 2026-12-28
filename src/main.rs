@@ -25,9 +25,10 @@ pub mod core;
 #[cfg(test)]
 mod dependency_tests;
 pub mod model;
+pub mod simulation;
 use analysis::{
-    ConflictItem, SelectionPhase, build_wish_rows, compute_best_case_credits, credit_limit_note,
-    find_conflicts, find_order_advice, format_credits, format_vacancy_message,
+    ConflictItem, SelectionPhase, build_wish_rows_no_estimate, compute_best_case_credits,
+    credit_limit_note, find_conflicts, format_credits, format_vacancy_message,
     parse_course_page_html,
 };
 use core::{
@@ -35,6 +36,10 @@ use core::{
     preprocess_file_content,
 };
 use model::Course;
+use simulation::{
+    DEFAULT_TRIALS, Scenario, SimulationContext, compare_wish_orders, format_skip_range,
+    resolve_need_codes, resolve_want_code,
+};
 
 #[derive(Parser, Debug)]
 #[command(author, about = "台灣科技大學\n選課志願序小幫手", long_about)]
@@ -44,6 +49,12 @@ struct Args {
     /// 選課階段：pre 使用初選人數上限，adddrop 使用加退選人數上限
     #[arg(long, value_enum)]
     phase: Option<SelectionPhase>,
+    /// 最想上的課程代碼（略過互動詢問）
+    #[arg(long)]
+    want: Option<String>,
+    /// 至少要上其中一門的課程代碼，以逗號分隔（略過互動詢問）
+    #[arg(long)]
+    need: Option<String>,
 }
 
 /// 課程空缺狀態追蹤
@@ -708,10 +719,176 @@ async fn wait_interval(duration: Duration) {
     println!();
 }
 
+fn prompt_want_index(wishes: &[analysis::WishEntry], courses: &HashMap<String, &Course>) -> usize {
+    let default_idx = wishes
+        .iter()
+        .position(|w| courses.contains_key(&w.course_id))
+        .unwrap_or(0);
+    loop {
+        let default_code = &wishes[default_idx].course_id;
+        let input = read_input(&format!(
+            "\n最想上的課（輸入課程代碼，按 Enter 預設為志願 {} {default_code}）: ",
+            wishes[default_idx].rank
+        ));
+        if input.is_empty() {
+            return default_idx;
+        }
+        match resolve_want_code(&input, wishes, courses) {
+            Ok(idx) => return idx,
+            Err(msg) => println!("❌ {msg}，請重新輸入"),
+        }
+    }
+}
+
+fn prompt_need_indices(
+    wishes: &[analysis::WishEntry],
+    courses: &HashMap<String, &Course>,
+) -> Vec<usize> {
+    loop {
+        let input = read_input("至少要上其中一門的課（逗號分隔課程代碼，按 Enter 表示無）: ");
+        if input.is_empty() {
+            return Vec::new();
+        }
+        match resolve_need_codes(&input, wishes, courses) {
+            Ok(indices) => return indices,
+            Err(msg) => println!("❌ {msg}，請重新輸入"),
+        }
+    }
+}
+
+fn run_order_comparison_ui(
+    ctx: &SimulationContext,
+    wishes: &[analysis::WishEntry],
+    courses: &HashMap<String, &Course>,
+    cli_want: Option<&str>,
+    cli_need: Option<&str>,
+) -> anyhow::Result<()> {
+    let fav_idx = match cli_want {
+        Some(raw) => resolve_want_code(raw, wishes, courses)
+            .map_err(|e| anyhow::anyhow!("--want 參數錯誤：{e}"))?,
+        None => prompt_want_index(wishes, courses),
+    };
+    let need_indices = match cli_need {
+        Some(raw) => resolve_need_codes(raw, wishes, courses)
+            .map_err(|e| anyhow::anyhow!("--need 參數錯誤：{e}"))?,
+        None => prompt_need_indices(wishes, courses),
+    };
+
+    let result = compare_wish_orders(ctx, fav_idx, &need_indices);
+    println!("\n【志願序比較結果】");
+    if result.kept_original {
+        println!("目前順序在已比較的候選順序中已是最佳解（未窮舉所有可能排列，僅供參考）。");
+        return Ok(());
+    }
+
+    println!("建議順序（僅依假設情境提供參考，程式不會修改學校系統資料，且未窮舉所有排列）：");
+    for (i, &ci) in result.best.order.iter().enumerate() {
+        let suffix = if ctx.is_known(ci) {
+            String::new()
+        } else {
+            "（查詢失敗，已排除於模擬）".to_string()
+        };
+        println!(
+            "{}. {} {}{}",
+            i + 1,
+            ctx.course_id(ci),
+            ctx.course_name(ci),
+            suffix
+        );
+    }
+
+    #[derive(tabled::Tabled)]
+    struct CompareRow {
+        #[tabled(rename = "指標")]
+        metric: String,
+        #[tabled(rename = "分散")]
+        flat: String,
+        #[tabled(rename = "依類型")]
+        typed: String,
+        #[tabled(rename = "搶課")]
+        rush: String,
+    }
+
+    let fmt_pct_pair =
+        |a: f64, b: f64| -> String { format!("{:.0}% → {:.0}%", a * 100.0, b * 100.0) };
+    let mut cmp_rows = vec![CompareRow {
+        metric: format!("最想上（{}）", ctx.course_id(fav_idx)),
+        flat: fmt_pct_pair(
+            result.original.scenarios[0].fav_prob,
+            result.best.scenarios[0].fav_prob,
+        ),
+        typed: fmt_pct_pair(
+            result.original.scenarios[1].fav_prob,
+            result.best.scenarios[1].fav_prob,
+        ),
+        rush: fmt_pct_pair(
+            result.original.scenarios[2].fav_prob,
+            result.best.scenarios[2].fav_prob,
+        ),
+    }];
+    if result.has_needed {
+        cmp_rows.push(CompareRow {
+            metric: "至少一門".to_string(),
+            flat: fmt_pct_pair(
+                result.original.scenarios[0].need_prob,
+                result.best.scenarios[0].need_prob,
+            ),
+            typed: fmt_pct_pair(
+                result.original.scenarios[1].need_prob,
+                result.best.scenarios[1].need_prob,
+            ),
+            rush: fmt_pct_pair(
+                result.original.scenarios[2].need_prob,
+                result.best.scenarios[2].need_prob,
+            ),
+        });
+    }
+    cmp_rows.push(CompareRow {
+        metric: "平均學分".to_string(),
+        flat: format!(
+            "{:.1} → {:.1}",
+            result.original.scenarios[0].avg_credits, result.best.scenarios[0].avg_credits
+        ),
+        typed: format!(
+            "{:.1} → {:.1}",
+            result.original.scenarios[1].avg_credits, result.best.scenarios[1].avg_credits
+        ),
+        rush: format!(
+            "{:.1} → {:.1}",
+            result.original.scenarios[2].avg_credits, result.best.scenarios[2].avg_credits
+        ),
+    });
+
+    let mut cmp_table = Table::new(&cmp_rows);
+    cmp_table
+        .modify(Segment::all(), Alignment::center())
+        .with(Style::ascii_rounded())
+        .with(Panel::header("目前順序 → 建議順序"));
+    println!("{cmp_table}");
+
+    if !result.sacrifices.is_empty() {
+        println!("\n代價（任一情境實際選上機率下降 10 個百分點以上）：");
+        for item in &result.sacrifices {
+            let detail = item
+                .drops
+                .iter()
+                .map(|(sc, from, to)| format!("{sc}: {from:.0}% → {to:.0}%"))
+                .collect::<Vec<_>>()
+                .join("；");
+            println!("- {} {}：{detail}", item.course_id, item.course_name);
+        }
+    }
+
+    println!("\n註：以上為假設情境下的模擬建議，程式不會更動學校選課系統上的任何資料。");
+    Ok(())
+}
+
 /// 原始選課分析功能
 async fn run_original_analysis(
     file_path: String,
     cli_phase: Option<SelectionPhase>,
+    cli_want: Option<&str>,
+    cli_need: Option<&str>,
 ) -> anyhow::Result<()> {
     let file_content = std::fs::read_to_string(&file_path)?;
     let processed_html = preprocess_file_content(&file_content);
@@ -789,127 +966,234 @@ async fn run_original_analysis(
             .collect();
         let show_estimate = phase == SelectionPhase::Preregistration;
 
-        let wish_rows =
-            build_wish_rows(&page.wishes, &page.pre_assigned, &course_map, show_estimate);
-
-        let mut table = Table::new(&wish_rows);
-        if !show_estimate {
-            table.with(Remove::column(Columns::one(8)));
-        }
-        table
-            .modify(Segment::all(), Alignment::center())
-            .with(Style::ascii_rounded())
-            .with(Panel::header(format!(
-                "{}學年期 選課志願序分析結果（{}）",
-                semester,
-                phase.label()
-            )));
-        println!("{table}");
-
-        println!("\n說明：");
-        println!("- 「比例機率(%)」是未考慮志願順序的單純比例估算。");
         if show_estimate {
-            println!(
-                "- 對手志願序不公開，「志願序估計」假設三種志願分布（1–6 志願均勻、1–4 志願均勻、多數人集中填在前幾志願）；選課人數達上限 2 倍以上時，另納入全部對手都填第 1 志願的情境。"
+            let ctx = SimulationContext::new(
+                &page.wishes,
+                &page.pre_assigned,
+                &course_map,
+                student_identity.as_ref(),
+                DEFAULT_TRIALS,
             );
-            println!(
-                "- 同志願序另依「前一志願中選則扣 50 分」規則，假設同序對手中 30%–70% 剛中選前一志願。"
-            );
-            println!(
-                "- 下限 70% 以上為「有把握」、上限 30% 以下為「機會低」，其餘為「不確定」。數值取到最接近的 5%，區間兩端的 5、95 也包含更低、更高的情況。"
-            );
-            println!(
-                "- 此估計未計入你自己的衝堂結果（較高志願中選導致較低志願略過）；對手的衝堂與退選沒有公開資料，也未計入，僅供參考。"
-            );
-        }
+            let initial_order: Vec<usize> = (0..page.wishes.len()).collect();
+            let eval = ctx.evaluate_order(&initial_order, None, &[]);
+            let sim_rows = ctx.format_wish_rows(&eval);
 
-        if !page.pre_assigned.is_empty() {
-            println!("\n【已預排課程（不需志願）】");
-            for pre in &page.pre_assigned {
-                if let Some(course) = course_map.get(&pre.course_id) {
-                    let node_display = if course.node.trim().is_empty() {
-                        "未提供"
-                    } else {
-                        course.node.trim()
-                    };
-                    println!(
-                        "- {} {} | 節次: {} | 學分: {}",
-                        pre.course_id, course.course_name, node_display, course.course_times
-                    );
-                } else {
-                    println!(
-                        "- {} {} | 查詢失敗，未納入衝堂與學分計算",
-                        pre.course_id, pre.name
-                    );
-                }
-            }
-        }
+            let mut table = Table::new(&sim_rows);
+            table
+                .modify(Segment::all(), Alignment::center())
+                .with(Style::ascii_rounded())
+                .with(Panel::header(format!(
+                    "{}學年期 選課志願序分析結果（{}）",
+                    semester,
+                    phase.label()
+                )));
+            println!("{table}");
 
-        let advice = find_order_advice(&page.wishes, &course_map);
-        if !advice.is_empty() {
-            println!("\n【志願順序提醒】");
-            for item in &advice {
-                let ranks = item
-                    .ahead_of_ranks
+            println!("\n說明：");
+            println!(
+                "- 三種情境皆為假設（非統計資料，因對手志願序不公開）：「分散」假設各類課程皆平均落在第 1–6 志願；「依類型」假設語言/通識較靠前（1–3）、系上課程較靠後（3–8）、國防與體育為 1–6；「搶課」假設語言/通識為 1–2、國防為 1–3、系上與體育為 1–6。"
+            );
+            println!(
+                "- 「比例機率(%)」忽略志願順序，等同第 1 志願最壞情況（所有對手都填第 1 志願）的基準值；三情境欄位則為含個人衝堂、學分/通識/體育上限略過，以及「前一志願中選則扣 50 分」規則後的實際選上機率。"
+            );
+            println!(
+                "- 把握度依三種情境未四捨五入數值分類（下限 70% 以上為「有把握」、上限 30% 以下為「機會低」，其餘為「不確定」）；顯示數值取最接近的 5%，非零低於 2.5% 顯示 <5，未必中且高於 97.5% 顯示 >95。"
+            );
+            println!(
+                "- 模擬未計入對手的衝堂與退選（無公開資料）；有名額也不代表符合修課資格，請以學校系統為準。"
+            );
+
+            let missing = ctx.missing_wishes();
+            if !missing.is_empty() {
+                let list = missing
                     .iter()
-                    .map(|r| r.to_string())
+                    .map(|(r, id)| format!("志願 {r} {id}"))
                     .collect::<Vec<_>>()
                     .join("、");
                 println!(
-                    "- 志願 {} {} {} 目前不限人數或未超額，排在超額課程（志願 {}）之前；依目前人數往後移通常不會影響該課錄取。",
-                    item.rank, item.course_id, item.course_name, ranks
+                    "- 注意：以下課程查詢失敗，已排除於模擬之外（保留原志願位置，且其後志願不計前一次中選扣分）：{list}"
                 );
             }
-        }
 
-        let conflicts = find_conflicts(&page.pre_assigned, &page.wishes, &course_map);
-        if !conflicts.is_empty() {
-            println!("\n【衝堂檢查】");
-            for pair in &conflicts {
-                let explanation = match (&pair.first, &pair.second) {
-                    (ConflictItem::PreAssigned { .. }, ConflictItem::Wish { .. }) => {
-                        "已預排課程固定存在，該志願與其衝堂而無法同時選上（將略過）"
+            if !page.pre_assigned.is_empty() {
+                println!("\n【已預排課程（不需志願）】");
+                for pre in &page.pre_assigned {
+                    if let Some(course) = course_map.get(&pre.course_id) {
+                        let node_display = if course.node.trim().is_empty() {
+                            "未提供"
+                        } else {
+                            course.node.trim()
+                        };
+                        println!(
+                            "- {} {} | 節次: {} | 學分: {}",
+                            pre.course_id, course.course_name, node_display, course.course_times
+                        );
+                    } else {
+                        println!(
+                            "- {} {} | 查詢失敗，未納入衝堂與學分計算",
+                            pre.course_id, pre.name
+                        );
                     }
-                    (ConflictItem::Wish { .. }, ConflictItem::Wish { .. }) => {
-                        "若較高志願中選，較低志願將因衝堂而略過"
-                    }
-                    _ => "兩門已預排課程時段重疊，請以學校系統為準",
-                };
+                }
+            }
+
+            let warnings = ctx.skip_warnings(&eval);
+            if !warnings.is_empty() {
+                println!("\n【可能被略過的志願】");
+                for w in &warnings {
+                    println!(
+                        "- 志願 {} {} {}：原因「{}」，略過機率區間 {}",
+                        w.rank,
+                        w.course_id,
+                        w.course_name,
+                        w.reasons.join("／"),
+                        format_skip_range(w.min_skip_prob, w.max_skip_prob)
+                    );
+                }
+            }
+
+            let conflicts = find_conflicts(&page.pre_assigned, &page.wishes, &course_map);
+            if !conflicts.is_empty() {
+                println!("\n【衝堂檢查】");
+                for pair in &conflicts {
+                    let explanation = match (&pair.first, &pair.second) {
+                        (ConflictItem::PreAssigned { .. }, ConflictItem::Wish { .. }) => {
+                            "已預排課程固定存在，該志願與其衝堂而無法同時選上（將略過）"
+                        }
+                        (ConflictItem::Wish { .. }, ConflictItem::Wish { .. }) => {
+                            "若較高志願中選，較低志願將因衝堂而略過"
+                        }
+                        _ => "兩門已預排課程時段重疊，請以學校系統為準",
+                    };
+                    println!(
+                        "- {} 與 {} 衝堂（共同節次: {}）— {}",
+                        pair.first.display_label(),
+                        pair.second.display_label(),
+                        pair.shared_periods.join(", "),
+                        explanation
+                    );
+                }
+            }
+
+            let max_credits = ctx.compute_max_credits();
+            println!("\n【學分摘要】");
+            println!(
+                "各情境平均學分（含已預排 {}）：{} {:.1} / {} {:.1} / {} {:.1}",
+                format_credits(ctx.pre_assigned_credits()),
+                Scenario::Flat.label(),
+                eval.scenarios[0].avg_credits,
+                Scenario::Typed.label(),
+                eval.scenarios[1].avg_credits,
+                Scenario::Rush.label(),
+                eval.scenarios[2].avg_credits,
+            );
+            println!(
+                "最大可修學分（不衝堂且符合上限之最佳組合，含已預排）：{} 學分",
+                format_credits(max_credits)
+            );
+            let unparseable = ctx.unparseable_credit_courses();
+            if !unparseable.is_empty() {
                 println!(
-                    "- {} 與 {} 衝堂（共同節次: {}）— {}",
-                    pair.first.display_label(),
-                    pair.second.display_label(),
-                    pair.shared_periods.join(", "),
-                    explanation
+                    "注意：以下課程學分格式無法解析，未計入總和：{}",
+                    unparseable.join("、")
                 );
             }
-        }
+            if let Some(note) = credit_limit_note(max_credits, student_identity.as_ref()) {
+                println!("{note}");
+            }
 
-        let credits = compute_best_case_credits(&page.pre_assigned, &page.wishes, &course_map);
-        println!("\n【最佳情況學分試算】");
-        println!(
-            "依序全部志願皆中選（衝堂略過）並計入已預排課程：共 {} 學分（已預排 {} + 志願 {}）",
-            format_credits(credits.total_credits),
-            format_credits(credits.pre_assigned_credits),
-            format_credits(credits.wish_credits)
-        );
-        if !credits.skipped_conflicts.is_empty() {
-            println!("試算時因衝堂略過：{}", credits.skipped_conflicts.join("、"));
-        }
-        if !credits.missing_courses.is_empty() {
+            let known_count = (0..ctx.num_wishes()).filter(|&i| ctx.is_known(i)).count();
+            if page.wishes.len() >= 2 && known_count >= 1 {
+                run_order_comparison_ui(&ctx, &page.wishes, &course_map, cli_want, cli_need)?;
+            }
+        } else {
+            let wish_rows = build_wish_rows_no_estimate(&page.wishes, &course_map);
+            let mut table = Table::new(&wish_rows);
+            table
+                .modify(Segment::all(), Alignment::center())
+                .with(Style::ascii_rounded())
+                .with(Panel::header(format!(
+                    "{}學年期 選課志願序分析結果（{}）",
+                    semester,
+                    phase.label()
+                )));
+            println!("{table}");
+
+            println!("\n說明：");
+            println!("- 「比例機率(%)」是未考慮志願順序的單純比例估算。");
+
+            if !page.pre_assigned.is_empty() {
+                println!("\n【已預排課程（不需志願）】");
+                for pre in &page.pre_assigned {
+                    if let Some(course) = course_map.get(&pre.course_id) {
+                        let node_display = if course.node.trim().is_empty() {
+                            "未提供"
+                        } else {
+                            course.node.trim()
+                        };
+                        println!(
+                            "- {} {} | 節次: {} | 學分: {}",
+                            pre.course_id, course.course_name, node_display, course.course_times
+                        );
+                    } else {
+                        println!(
+                            "- {} {} | 查詢失敗，未納入衝堂與學分計算",
+                            pre.course_id, pre.name
+                        );
+                    }
+                }
+            }
+
+            let conflicts = find_conflicts(&page.pre_assigned, &page.wishes, &course_map);
+            if !conflicts.is_empty() {
+                println!("\n【衝堂檢查】");
+                for pair in &conflicts {
+                    let explanation = match (&pair.first, &pair.second) {
+                        (ConflictItem::PreAssigned { .. }, ConflictItem::Wish { .. }) => {
+                            "已預排課程固定存在，該志願與其衝堂而無法同時選上（將略過）"
+                        }
+                        (ConflictItem::Wish { .. }, ConflictItem::Wish { .. }) => {
+                            "若較高志願中選，較低志願將因衝堂而略過"
+                        }
+                        _ => "兩門已預排課程時段重疊，請以學校系統為準",
+                    };
+                    println!(
+                        "- {} 與 {} 衝堂（共同節次: {}）— {}",
+                        pair.first.display_label(),
+                        pair.second.display_label(),
+                        pair.shared_periods.join(", "),
+                        explanation
+                    );
+                }
+            }
+
+            let credits = compute_best_case_credits(&page.pre_assigned, &page.wishes, &course_map);
+            println!("\n【最佳情況學分試算】");
             println!(
-                "注意：以下課程查詢失敗，未計入學分試算：{}",
-                credits.missing_courses.join("、")
+                "依序全部志願皆中選（衝堂略過）並計入已預排課程：共 {} 學分（已預排 {} + 志願 {}）",
+                format_credits(credits.total_credits),
+                format_credits(credits.pre_assigned_credits),
+                format_credits(credits.wish_credits)
             );
-        }
-        if !credits.unparseable_credits.is_empty() {
-            println!(
-                "注意：以下課程學分格式無法解析，未計入總和：{}",
-                credits.unparseable_credits.join("、")
-            );
-        }
-        if let Some(note) = credit_limit_note(credits.total_credits, student_identity.as_ref()) {
-            println!("{note}");
+            if !credits.skipped_conflicts.is_empty() {
+                println!("試算時因衝堂略過：{}", credits.skipped_conflicts.join("、"));
+            }
+            if !credits.missing_courses.is_empty() {
+                println!(
+                    "注意：以下課程查詢失敗，未計入學分試算：{}",
+                    credits.missing_courses.join("、")
+                );
+            }
+            if !credits.unparseable_credits.is_empty() {
+                println!(
+                    "注意：以下課程學分格式無法解析，未計入總和：{}",
+                    credits.unparseable_credits.join("、")
+                );
+            }
+            if let Some(note) = credit_limit_note(credits.total_credits, student_identity.as_ref())
+            {
+                println!("{note}");
+            }
         }
     } else {
         unsafe_courses.sort_by(|a, b| b.choice_rate.total_cmp(&a.choice_rate));
@@ -975,7 +1259,14 @@ async fn main() {
                     }
                 };
 
-                if let Err(e) = run_original_analysis(file_path, args.phase).await {
+                if let Err(e) = run_original_analysis(
+                    file_path,
+                    args.phase,
+                    args.want.as_deref(),
+                    args.need.as_deref(),
+                )
+                .await
+                {
                     eprintln!("分析失敗: {e}");
                 }
                 // 執行完畢後會自動返回主選單
