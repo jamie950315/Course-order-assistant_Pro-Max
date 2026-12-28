@@ -84,7 +84,7 @@ pub struct Course {
     #[tabled(rename = "全半")]
     pub all_year: String,
     #[serde(default)]
-    #[tabled(rename = "選上機率(%)[忽略志願序]")]
+    #[tabled(rename = "選上機率(%)")]
     pub success_rate: f32,
     #[serde(default)]
     #[tabled(rename = "選課比例")]

@@ -5,7 +5,7 @@ use regex::Regex;
 use scraper::{Html, Selector};
 use tabled::Tabled;
 
-use crate::model::{Course, StudentIdentity};
+use crate::model::{Course, CourseDetail, StudentIdentity};
 
 /// Capacity value that represents an unlimited course seat cap in the NTUST API.
 pub const UNLIMITED_CAPACITY: i32 = 9999;
@@ -13,10 +13,10 @@ pub const UNLIMITED_CAPACITY: i32 = 9999;
 /// Selection phase determines which API capacity field applies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum SelectionPhase {
-    /// Preregistration for continuing students (`Restrict1`).
+    /// 舊生初選（使用初選人數上限）
     #[value(name = "pre")]
     Preregistration,
-    /// Add/drop period and freshman first-semester preregistration (`Restrict2`).
+    /// 加退選及新生第一學期初選（使用加退選人數上限）
     #[value(name = "adddrop")]
     AddDrop,
 }
@@ -24,8 +24,8 @@ pub enum SelectionPhase {
 impl SelectionPhase {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Preregistration => "初選（Restrict1）",
-            Self::AddDrop => "加退選／新生第一學期初選（Restrict2）",
+            Self::Preregistration => "初選",
+            Self::AddDrop => "加退選／新生第一學期初選",
         }
     }
 
@@ -266,6 +266,23 @@ pub fn estimate_wish_probability(
     }
 }
 
+/// Apply a matching PE per-department limit so applicant count, capacity,
+/// display string, and derived rates all reflect the department quota.
+pub fn apply_department_limit(
+    course: &mut Course,
+    dept_limit: &CourseDetail,
+) -> Result<(), String> {
+    let capacity = Capacity::from_raw(&dept_limit.restrict)
+        .map_err(|e| format!("{}: {e}", course.course_id))?;
+    course.student_count = dept_limit.persons;
+    course.capacity = capacity;
+    course.student_limit = capacity.display_string();
+    let (choice_rate, success_rate) = compute_simple_rates(dept_limit.persons, capacity);
+    course.choice_rate = choice_rate;
+    course.success_rate = success_rate;
+    Ok(())
+}
+
 /// Wish-order course row for tabled display.
 #[derive(Tabled)]
 pub struct WishCourseRow {
@@ -273,28 +290,18 @@ pub struct WishCourseRow {
     pub rank: usize,
     #[tabled(rename = "課程代碼")]
     pub course_id: String,
-    #[tabled(rename = "選課人數")]
-    pub student_count: i32,
-    #[tabled(rename = "人數上限")]
-    pub student_limit: String,
-    #[tabled(rename = "授課老師")]
-    pub course_teacher: String,
     #[tabled(rename = "課程名稱")]
     pub course_name: String,
     #[tabled(rename = "上課星期節次")]
     pub node: String,
-    #[tabled(rename = "上課教室")]
-    pub class_room_no: String,
     #[tabled(rename = "學分")]
     pub course_times: String,
-    #[tabled(rename = "必選修")]
-    pub require_option: String,
-    #[tabled(rename = "全半")]
-    pub all_year: String,
-    #[tabled(rename = "選上機率(%)[忽略志願序]")]
-    pub success_rate: f32,
-    #[tabled(rename = "選課比例")]
-    pub choice_rate: f32,
+    #[tabled(rename = "選課人數")]
+    pub student_count: String,
+    #[tabled(rename = "人數上限")]
+    pub student_limit: String,
+    #[tabled(rename = "比例機率(%)")]
+    pub success_rate: String,
     #[tabled(rename = "志願序估計(%)")]
     pub wish_estimate: String,
 }
@@ -306,21 +313,46 @@ impl WishCourseRow {
         } else {
             String::new()
         };
+        let node = if course.node.trim().is_empty() {
+            "-".to_string()
+        } else {
+            course.node.trim().to_string()
+        };
+        let course_times = if course.course_times.trim().is_empty() {
+            "-".to_string()
+        } else {
+            course.course_times.trim().to_string()
+        };
         Self {
             rank,
             course_id: course.course_id.clone(),
-            student_count: course.student_count,
-            student_limit: course.student_limit.clone(),
-            course_teacher: course.course_teacher.clone(),
             course_name: course.course_name.clone(),
-            node: course.node.clone(),
-            class_room_no: course.class_room_no.clone(),
-            course_times: course.course_times.clone(),
-            require_option: course.require_option.clone(),
-            all_year: course.all_year.clone(),
-            success_rate: course.success_rate,
-            choice_rate: course.choice_rate,
+            node,
+            course_times,
+            student_count: course.student_count.to_string(),
+            student_limit: course.student_limit.clone(),
+            success_rate: format!("{}", course.success_rate),
             wish_estimate,
+        }
+    }
+
+    pub fn failed(wish: &WishEntry) -> Self {
+        let name = wish.name.trim();
+        let course_name = if name.is_empty() {
+            "查詢失敗".to_string()
+        } else {
+            format!("{name}（查詢失敗）")
+        };
+        Self {
+            rank: wish.rank,
+            course_id: wish.course_id.clone(),
+            course_name,
+            node: "-".to_string(),
+            course_times: "-".to_string(),
+            student_count: "-".to_string(),
+            student_limit: "-".to_string(),
+            success_rate: "-".to_string(),
+            wish_estimate: "-".to_string(),
         }
     }
 }
@@ -1193,5 +1225,62 @@ mod tests {
             SelectionPhase::parse_input("invalid", SelectionPhase::AddDrop),
             None
         );
+    }
+
+    #[test]
+    fn pe_department_limit_overrides_count_capacity_and_estimates() {
+        let mut course = make_course(
+            "PE1001301",
+            "體育示例",
+            120,
+            Capacity::Unlimited,
+            "T3,T4",
+            "0",
+        );
+        let dept_limit = CourseDetail {
+            education_code: "4".to_string(),
+            department_aliase: "四技資工二".to_string(),
+            restrict: "20".to_string(),
+            persons: 40,
+        };
+
+        apply_department_limit(&mut course, &dept_limit).unwrap();
+
+        assert_eq!(course.student_count, 40);
+        assert_eq!(course.capacity, Capacity::Limited(20));
+        assert_eq!(course.student_limit, "20");
+        assert_eq!(course.choice_rate, 2.0);
+        assert_eq!(course.success_rate, 50.0);
+        assert!(!course.capacity.is_certain(course.student_count));
+        assert!(course.capacity.is_oversubscribed(course.student_count));
+
+        let estimate = estimate_wish_probability(course.student_count, course.capacity, 3);
+        assert!(estimate.uniform_6 < 100.0);
+        assert!(estimate.uniform_4 < 100.0);
+        assert!(estimate.front_loaded < 100.0);
+    }
+
+    #[test]
+    fn failed_wish_row_keeps_position_and_marks_failure() {
+        let wish = WishEntry {
+            rank: 2,
+            course_id: "EE9999301".to_string(),
+            name: "查無示例".to_string(),
+        };
+        let row = WishCourseRow::failed(&wish);
+        assert_eq!(row.rank, 2);
+        assert_eq!(row.course_id, "EE9999301");
+        assert!(row.course_name.contains("查詢失敗"));
+        assert_eq!(row.student_count, "-");
+        assert_eq!(row.student_limit, "-");
+        assert_eq!(row.success_rate, "-");
+        assert_eq!(row.wish_estimate, "-");
+
+        let unnamed = WishEntry {
+            rank: 3,
+            course_id: "EE8888301".to_string(),
+            name: String::new(),
+        };
+        assert_eq!(WishCourseRow::failed(&unnamed).course_name, "查詢失敗");
     }
 }

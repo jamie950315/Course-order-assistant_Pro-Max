@@ -89,16 +89,21 @@ async fn live_semester_https_request() {
 #[test]
 fn course_parser_prefers_cart_table() {
     let html = "<p>CS2001301</p><table id='cartTable'><tr><td>CS1001301</td></tr></table>";
-    assert_eq!(core::extract_course_ids(html), vec!["CS1001301"]);
+    let page = crate::analysis::parse_course_page_html(html);
+    assert!(page.has_cart_table);
+    assert_eq!(page.all_course_ids(), vec!["CS1001301"]);
 }
 
 #[test]
 fn course_parser_supports_plain_html_and_empty_input() {
-    assert_eq!(
-        core::extract_course_ids("<p>CS1001301</p>"),
-        vec!["CS1001301"]
+    let page = crate::analysis::parse_course_page_html("<p>CS1001301</p>");
+    assert!(!page.has_cart_table);
+    assert_eq!(page.all_course_ids(), vec!["CS1001301"]);
+    assert!(
+        crate::analysis::parse_course_page_html("")
+            .all_course_ids()
+            .is_empty()
     );
-    assert!(core::extract_course_ids("").is_empty());
 }
 
 #[test]

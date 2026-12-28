@@ -1,12 +1,11 @@
 use std::fmt;
 
-use crate::analysis::{Capacity, SelectionPhase, compute_simple_rates};
+use crate::analysis::{Capacity, SelectionPhase, apply_department_limit, compute_simple_rates};
 use crate::model::{Course, CourseDetailResponse, StudentIdentity};
 use anyhow::{Result, anyhow};
 use encoding_rs::Encoding;
 use futures::{StreamExt, stream::FuturesUnordered};
 use mailparse::{MailHeaderMap, ParsedMail, parse_mail};
-use regex::Regex;
 use reqwest::Client;
 use scraper::{Html, Selector};
 use serde_json::{Value, from_value, json};
@@ -113,12 +112,7 @@ pub async fn get_course_info(
                     .iter()
                     .find(|d| d.department_aliase == search_string)
                 {
-                    let capacity = Capacity::from_raw(&dept_limit.restrict)
-                        .map_err(|e| anyhow!("{course_id}: {e}"))?;
-                    let (choice_rate, success_rate) =
-                        compute_simple_rates(dept_limit.persons, capacity);
-                    data.choice_rate = choice_rate;
-                    data.success_rate = success_rate;
+                    apply_department_limit(&mut data, dept_limit).map_err(|e| anyhow!(e))?;
                 }
             }
             Err(_) => return Ok(data),
@@ -345,27 +339,6 @@ pub fn preprocess_file_content(file_content: &str) -> String {
     }
 
     file_content.to_string()
-}
-
-pub fn extract_course_ids(file_content: &str) -> Vec<String> {
-    let processed = preprocess_file_content(file_content);
-
-    let re = Regex::new(r"[A-Z]{2}[G|1-9]{1}[AB|0-9]{3}[0|1|3|5|7]{1}[0-9]{2}")
-        .expect("Regex 模板創建失敗");
-
-    let document = Html::parse_document(&processed);
-    let selector = Selector::parse("#cartTable").expect("無法解析選擇器");
-
-    if let Some(node) = document.select(&selector).next() {
-        let sub_html = node.html();
-        re.find_iter(&sub_html)
-            .map(|m| m.as_str().to_string())
-            .collect()
-    } else {
-        re.find_iter(&processed)
-            .map(|m| m.as_str().to_string())
-            .collect()
-    }
 }
 
 /// Extract student identity information from HTML content

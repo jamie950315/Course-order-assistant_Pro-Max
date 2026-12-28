@@ -41,7 +41,7 @@ use model::Course;
 struct Args {
     #[arg(required = false)]
     file_path: Option<String>,
-    /// Selection phase: pre (Restrict1) or adddrop (Restrict2)
+    /// 選課階段：pre 使用初選人數上限，adddrop 使用加退選人數上限
     #[arg(long, value_enum)]
     phase: Option<SelectionPhase>,
 }
@@ -342,8 +342,8 @@ fn select_phase(
     };
     loop {
         println!("\n{heading}");
-        println!("1. 初選（Restrict1：本校初選人數上限，限舊生）");
-        println!("2. 加退選／新生第一學期初選（Restrict2）");
+        println!("1. 初選（初選人數上限，限舊生）");
+        println!("2. 加退選／新生第一學期初選（加退選人數上限）");
         let input = read_input(&format!("請選擇階段 (1/2，{default_hint}): "));
         if let Some(phase) = SelectionPhase::parse_input(&input, default) {
             println!("✓ 已選擇階段: {}", phase.label());
@@ -723,14 +723,14 @@ async fn run_original_analysis(
         phase
     } else if page.has_cart_table {
         println!(
-            "偵測到初選登記選課頁面（cartTable），預設使用初選人數上限（Restrict1）；若需改用加退選上限，請加上 --phase adddrop。"
+            "偵測到初選登記選課頁面，預設使用初選人數上限；若需改用加退選人數上限，請加上 --phase adddrop。"
         );
         SelectionPhase::Preregistration
     } else {
         select_phase(
             None,
             SelectionPhase::Preregistration,
-            "未偵測到初選登記頁面（cartTable），請選擇分析階段:",
+            "未偵測到初選登記選課頁面，請選擇分析階段:",
         )
     };
 
@@ -792,19 +792,15 @@ async fn run_original_analysis(
         let wish_rows: Vec<WishCourseRow> = page
             .wishes
             .iter()
-            .filter_map(|w| {
-                let course = course_map.get(&w.course_id)?;
-                Some(WishCourseRow::from_course(w.rank, course, show_estimate))
+            .map(|w| match course_map.get(&w.course_id) {
+                Some(course) => WishCourseRow::from_course(w.rank, course, show_estimate),
+                None => WishCourseRow::failed(w),
             })
             .collect();
-        let hide_classroom = wish_rows.iter().all(|r| r.class_room_no.is_empty());
 
         let mut table = Table::new(&wish_rows);
         if !show_estimate {
-            table.with(Remove::column(Columns::one(13)));
-        }
-        if hide_classroom {
-            table.with(Remove::column(Columns::one(7)));
+            table.with(Remove::column(Columns::one(8)));
         }
         table
             .modify(Segment::all(), Alignment::center())
@@ -816,13 +812,13 @@ async fn run_original_analysis(
             )));
         println!("{table}");
 
+        println!("\n說明：");
+        println!("- 「比例機率(%)」是未考慮志願順序的單純比例估算。");
         if show_estimate {
-            println!("\n說明：");
             println!(
-                "- 對手志願序不公開，「志願序估計(%)」是依三種假設情境（1–6 志願均勻、1–4 志願均勻、前重權重 4:3:2:1:1:1）計算的區間，僅供參考。"
+                "- 對手志願序不公開，「志願序估計(%)」是依三種假設情境（1–6 志願均勻、1–4 志願均勻、多數人集中填在前幾志願）計算的區間，僅供參考。"
             );
             println!("- 此估計未計入你自己的衝堂結果（較高志願中選導致較低志願略過）。");
-            println!("- 「選上機率(%)[忽略志願序]」為未考慮志願順序的單純比例估算。");
         }
 
         if !page.pre_assigned.is_empty() {
@@ -939,9 +935,8 @@ async fn run_original_analysis(
             .modify(Segment::all(), Alignment::center())
             .with(Style::ascii_rounded())
             .with(Panel::header(format!(
-                "{}學年期 選課志願序分析結果如下（{}）",
-                semester,
-                phase.label()
+                "{}學年期 選課志願序分析結果如下",
+                semester
             )));
 
         println!("{}", unsafe_part_table);
