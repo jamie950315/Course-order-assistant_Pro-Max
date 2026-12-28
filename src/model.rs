@@ -1,6 +1,8 @@
 use serde::{Deserialize, Deserializer};
 use tabled::Tabled;
 
+use crate::analysis::Capacity;
+
 #[derive(Debug, Deserialize, Tabled)]
 pub struct Course {
     #[serde(alias = "CourseNo")]
@@ -9,32 +11,80 @@ pub struct Course {
     #[serde(alias = "AllStudent")]
     #[tabled(rename = "選課人數")]
     pub student_count: i32,
-    #[serde(alias = "Restrict2")]
+    #[serde(
+        default,
+        alias = "Restrict1",
+        deserialize_with = "deserialize_null_default"
+    )]
+    #[tabled(skip)]
+    pub restrict1: String,
+    #[serde(
+        default,
+        alias = "Restrict2",
+        deserialize_with = "deserialize_null_default"
+    )]
+    #[tabled(skip)]
+    pub restrict2: String,
+    #[serde(skip)]
     #[tabled(rename = "人數上限")]
     pub student_limit: String,
-    #[serde(alias = "CourseTeacher")]
+    #[serde(skip)]
+    #[tabled(skip)]
+    pub capacity: Capacity,
+    #[serde(
+        default,
+        alias = "CourseTeacher",
+        deserialize_with = "deserialize_null_default"
+    )]
     #[tabled(rename = "授課老師")]
     pub course_teacher: String,
-    #[serde(alias = "CourseName")]
+    #[serde(
+        default,
+        alias = "CourseName",
+        deserialize_with = "deserialize_null_default"
+    )]
     #[tabled(rename = "課程名稱")]
     pub course_name: String,
-    #[serde(alias = "Node")]
+    #[serde(default, alias = "Node", deserialize_with = "deserialize_null_default")]
     #[tabled(rename = "上課星期節次")]
     pub node: String,
-    #[serde(alias = "ClassRoomNo", deserialize_with = "deserialize_null_default")]
+    #[serde(
+        default,
+        alias = "ClassRoomNo",
+        deserialize_with = "deserialize_null_default"
+    )]
     #[tabled(rename = "上課教室")]
     pub class_room_no: String,
-    #[serde(alias = "CreditPoint")]
+    #[serde(
+        default,
+        alias = "CreditPoint",
+        deserialize_with = "deserialize_null_default"
+    )]
     #[tabled(rename = "學分")]
     pub course_times: String,
-    #[serde(alias = "RequireOption")]
+    #[serde(
+        default,
+        alias = "Contents",
+        deserialize_with = "deserialize_null_default"
+    )]
+    #[tabled(skip)]
+    pub contents: String,
+    #[serde(
+        default,
+        alias = "RequireOption",
+        deserialize_with = "deserialize_null_default"
+    )]
     #[tabled(rename = "必選修")]
     pub require_option: String,
-    #[serde(alias = "AllYear")]
+    #[serde(
+        default,
+        alias = "AllYear",
+        deserialize_with = "deserialize_null_default"
+    )]
     #[tabled(rename = "全半")]
     pub all_year: String,
     #[serde(default)]
-    #[tabled(rename = "選上機率(%)")]
+    #[tabled(rename = "選上機率(%)[忽略志願序]")]
     pub success_rate: f32,
     #[serde(default)]
     #[tabled(rename = "選課比例")]

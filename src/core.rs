@@ -1,5 +1,6 @@
 use std::fmt;
 
+use crate::analysis::{Capacity, SelectionPhase, compute_simple_rates};
 use crate::model::{Course, CourseDetailResponse, StudentIdentity};
 use anyhow::{Result, anyhow};
 use encoding_rs::Encoding;
@@ -9,11 +10,6 @@ use regex::Regex;
 use reqwest::Client;
 use scraper::{Html, Selector};
 use serde_json::{Value, from_value, json};
-
-pub fn round_digits(num: f32, digits: i32) -> f32 {
-    let base = 10.0_f32.powi(digits);
-    (num * base).round() / base
-}
 
 impl fmt::Display for StudentIdentity {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -31,11 +27,61 @@ impl fmt::Display for StudentIdentity {
     }
 }
 
+pub fn parse_course_rows(rows: &[Value], course_id: &str, phase: SelectionPhase) -> Result<Course> {
+    if rows.is_empty() {
+        return Err(anyhow!("{course_id}: 查無課程資料"));
+    }
+    let mut data = from_value::<Course>(rows[0].clone())?;
+    for item in rows.iter().skip(1) {
+        let extra: Course = from_value(item.clone())?;
+        let extra_node = extra.node.trim();
+        if !extra_node.is_empty() {
+            if data.node.trim().is_empty() {
+                data.node = extra_node.to_string();
+            } else {
+                data.node = format!("{},{}", data.node.trim(), extra_node);
+            }
+        }
+        let extra_contents = extra.contents.trim();
+        if !extra_contents.is_empty() {
+            if data.contents.trim().is_empty() {
+                data.contents = extra_contents.to_string();
+            } else if data.contents.trim() != extra_contents {
+                data.contents = format!("{}; {}", data.contents.trim(), extra_contents);
+            }
+        }
+    }
+
+    let raw_limit = match phase {
+        SelectionPhase::Preregistration => &data.restrict1,
+        SelectionPhase::AddDrop => &data.restrict2,
+    };
+    let capacity = Capacity::from_raw(raw_limit).map_err(|e| anyhow!("{course_id}: {e}"))?;
+    data.capacity = capacity;
+    data.student_limit = capacity.display_string();
+    let (choice_rate, success_rate) = compute_simple_rates(data.student_count, capacity);
+    data.choice_rate = choice_rate;
+    data.success_rate = success_rate;
+
+    data.require_option = match data.require_option.as_str() {
+        "R" => "必".to_string(),
+        "E" => "選".to_string(),
+        _ => data.require_option,
+    };
+    data.all_year = match data.all_year.as_str() {
+        "F" => "全".to_string(),
+        "H" => "半".to_string(),
+        _ => data.all_year,
+    };
+    Ok(data)
+}
+
 pub async fn get_course_info(
     client: &Client,
     semester: &str,
     course_id: String,
     student_identity: Option<StudentIdentity>,
+    phase: SelectionPhase,
 ) -> Result<Course> {
     let url = "https://querycourse.ntust.edu.tw/querycourse/api/courses";
     let body = json!({
@@ -53,36 +99,7 @@ pub async fn get_course_info(
     let rows = json_array
         .as_array()
         .ok_or_else(|| anyhow!("課程資料格式錯誤"))?;
-    if rows.is_empty() {
-        return Err(anyhow!(course_id.to_string()));
-    }
-    let json_object = &json_array[0];
-    let mut data = from_value::<Course>(json_object.clone())?;
-    if rows.len() > 1 {
-        for item in rows.iter().skip(1) {
-            let extra: Course = from_value(item.clone())?;
-            data.node = format!("{},{}", data.node, extra.node);
-        }
-    }
-    let raw_choice_rate = (data.student_count as f32) / (data.student_limit).parse::<f32>()?;
-
-    data.choice_rate = round_digits(raw_choice_rate, 2);
-    data.success_rate = if data.choice_rate > 0.0 {
-        round_digits((100.0 / data.choice_rate).min(100.0), 2)
-    } else {
-        100.0
-    };
-
-    data.require_option = match data.require_option.as_str() {
-        "R" => "必".to_string(),
-        "E" => "選".to_string(),
-        _ => data.require_option,
-    };
-    data.all_year = match data.all_year.as_str() {
-        "F" => "全".to_string(),
-        "H" => "半".to_string(),
-        _ => data.all_year,
-    };
+    let mut data = parse_course_rows(rows, &course_id, phase)?;
     if !course_id.contains("PE") {
         return Ok(data);
     }
@@ -96,15 +113,12 @@ pub async fn get_course_info(
                     .iter()
                     .find(|d| d.department_aliase == search_string)
                 {
-                    let raw_choice_rate =
-                        (dept_limit.persons as f32) / dept_limit.restrict.parse::<f32>()?;
-
-                    data.choice_rate = round_digits(raw_choice_rate, 2);
-                    data.success_rate = if data.choice_rate > 0.0 {
-                        round_digits((100.0 / data.choice_rate).min(100.0), 2)
-                    } else {
-                        100.0
-                    };
+                    let capacity = Capacity::from_raw(&dept_limit.restrict)
+                        .map_err(|e| anyhow!("{course_id}: {e}"))?;
+                    let (choice_rate, success_rate) =
+                        compute_simple_rates(dept_limit.persons, capacity);
+                    data.choice_rate = choice_rate;
+                    data.success_rate = success_rate;
                 }
             }
             Err(_) => return Ok(data),
@@ -153,8 +167,9 @@ pub async fn fetch_all_courses(
     client: &Client,
     semester: &str,
     student_identity: Option<StudentIdentity>,
+    phase: SelectionPhase,
     callback: impl FnMut(),
-) -> (Vec<Course>, Vec<Course>, Vec<String>) {
+) -> (Vec<Course>, Vec<Course>, Vec<(String, String)>) {
     let mut unsafe_courses: Vec<Course> = Vec::new();
     let mut safe_courses = Vec::new();
     let mut unknown_courses = Vec::new();
@@ -165,11 +180,15 @@ pub async fn fetch_all_courses(
         let semester = semester.to_string();
         let identity = student_identity.clone();
 
-        futures.push(async move { get_course_info(&client, &semester, course_id, identity).await });
+        futures.push(async move {
+            let id = course_id.clone();
+            let result = get_course_info(&client, &semester, course_id, identity, phase).await;
+            (id, result)
+        });
     }
     let mut callback = callback;
 
-    while let Some(result) = futures.next().await {
+    while let Some((course_id, result)) = futures.next().await {
         callback();
         match result {
             Ok(course_info) => {
@@ -180,7 +199,7 @@ pub async fn fetch_all_courses(
                 }
             }
             Err(err) => {
-                unknown_courses.push(err.to_string());
+                unknown_courses.push((course_id, err.to_string()));
             }
         }
     }

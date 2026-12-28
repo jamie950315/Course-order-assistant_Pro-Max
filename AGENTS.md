@@ -27,6 +27,10 @@ Preserve both analysis and monitoring.
 - Topic names are not encryption or authentication. Treat the config and topic as private; never print them in test logs or commit them.
 - Missing configs use defaults; unreadable, invalid or unwritable configs produce errors instead of silent resets.
 - Configuration writes use tempfile and replace the destination only after the complete new file is written; Unix files are owner-only.
+- Selection phase chooses `Restrict1` (preregistration, `--phase pre`) or `Restrict2` (add/drop and freshman first-semester preregistration, `--phase adddrop`). Analysis defaults to preregistration for pages with `#cartTable` (stating so) and prompts with Enter = preregistration otherwise; monitoring prompts with Enter = add/drop. Passing `--phase` skips the prompt in both modes. PE per-department limits remain active.
+- Capacity `9999` means unlimited and displays as `不限`; it is always winnable in analysis and always vacant in monitoring.
+- When `#cartTable` provides wish order (and `#DetermineTable` provides pre-assigned courses), analysis prints rows in wish order (not split safe/unsafe), adds order advice when certain courses precede oversubscribed ones, lists time conflicts among wishes and pre-assigned courses, and estimates best-case credits (warning below 16 or above 25 only for 四技一/二/三年級, noting school rules prevail). In preregistration with wish order, compute deterministic binomial wish-rank ranges across uniform 1–6, uniform 1–4, and weights 4,3,2,1,1,1; clearly note that rival ranks are unknown and user conflicts are excluded, while labeling the simple ratio as ignoring wish order.
+- Monitoring terminal output and ntfy vacancy messages include a short eligibility reminder (class/department restrictions) and non-empty `Contents` remarks; titles and delivery-count rules remain unchanged. Null or missing `Node`/`Contents` fields must not crash, and failed course lookups must be reported without hiding other results.
 
 ## Verified environments
 

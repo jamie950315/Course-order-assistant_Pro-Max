@@ -20,12 +20,19 @@ use tabled::{
     },
 };
 use tokio::time::sleep;
+pub mod analysis;
 pub mod core;
 #[cfg(test)]
 mod dependency_tests;
 pub mod model;
+use analysis::{
+    ConflictItem, SelectionPhase, WishCourseRow, compute_best_case_credits, credit_limit_note,
+    find_conflicts, find_order_advice, format_credits, format_vacancy_message,
+    parse_course_page_html,
+};
 use core::{
-    extract_course_ids, extract_student_identity, fetch_all_courses, get_course_info, get_semester,
+    extract_student_identity, fetch_all_courses, get_course_info, get_semester,
+    preprocess_file_content,
 };
 use model::Course;
 
@@ -34,6 +41,9 @@ use model::Course;
 struct Args {
     #[arg(required = false)]
     file_path: Option<String>,
+    /// Selection phase: pre (Restrict1) or adddrop (Restrict2)
+    #[arg(long, value_enum)]
+    phase: Option<SelectionPhase>,
 }
 
 /// 課程空缺狀態追蹤
@@ -318,17 +328,43 @@ fn validate_course_code(code: &str) -> bool {
     true
 }
 
+fn select_phase(
+    cli_phase: Option<SelectionPhase>,
+    default: SelectionPhase,
+    heading: &str,
+) -> SelectionPhase {
+    if let Some(phase) = cli_phase {
+        return phase;
+    }
+    let default_hint = match default {
+        SelectionPhase::Preregistration => "Enter = 1. 初選",
+        SelectionPhase::AddDrop => "Enter = 2. 加退選",
+    };
+    loop {
+        println!("\n{heading}");
+        println!("1. 初選（Restrict1：本校初選人數上限，限舊生）");
+        println!("2. 加退選／新生第一學期初選（Restrict2）");
+        let input = read_input(&format!("請選擇階段 (1/2，{default_hint}): "));
+        if let Some(phase) = SelectionPhase::parse_input(&input, default) {
+            println!("✓ 已選擇階段: {}", phase.label());
+            return phase;
+        }
+        println!("❌ 無效的選項，請輸入 1、2 或直接按 Enter");
+    }
+}
+
 /// 帶重試機制的課程資訊查詢
 async fn get_course_info_with_retry(
     client: &Client,
     semester: &str,
     course_id: &str,
+    phase: SelectionPhase,
     max_attempts: u32,
 ) -> Result<Course, String> {
     let mut retries = 0;
 
     loop {
-        match get_course_info(client, semester, course_id.to_string(), None).await {
+        match get_course_info(client, semester, course_id.to_string(), None, phase).await {
             Ok(course) => return Ok(course),
             Err(e) => {
                 retries += 1;
@@ -352,10 +388,15 @@ async fn get_course_info_with_retry(
 }
 
 /// Configure monitoring before polling; configuration failures stop the operation.
-async fn monitor_courses() -> anyhow::Result<()> {
+async fn monitor_courses(cli_phase: Option<SelectionPhase>) -> anyhow::Result<()> {
     let client = http_client()?;
     let semester = get_semester(&client).await?;
     println!("\n當前學期: {semester}");
+    let phase = select_phase(
+        cli_phase,
+        SelectionPhase::AddDrop,
+        "請選擇監測人數上限使用的選課階段:",
+    );
     let path = get_config_path()?;
     let mut config = load_config_from(&path)?;
     let previous_topic = config.ntfy_topic.clone();
@@ -393,7 +434,7 @@ async fn monitor_courses() -> anyhow::Result<()> {
         }
         config.last_courses = Some(codes.join(","));
         save_config_to(&path, &config)?;
-        start_monitoring(&client, &semester, codes, &topic).await;
+        start_monitoring(&client, &semester, codes, &topic, phase).await;
         return Ok(());
     }
 }
@@ -454,6 +495,7 @@ async fn start_monitoring(
     semester: &str,
     course_codes: Vec<String>,
     ntfy_topic: &str,
+    phase: SelectionPhase,
 ) {
     // 詢問查詢間隔
     let interval = loop {
@@ -479,6 +521,7 @@ async fn start_monitoring(
     for code in &course_codes {
         println!("  - {}", code);
     }
+    println!("選課階段: {}", phase.label());
     println!("查詢間隔: {} 秒（含隨機延遲 ±2 秒）", interval);
     println!("通知設定: 發現空缺後每 5 分鐘通知一次，最多 12 次");
     println!("通知 Topic: {}", ntfy_topic);
@@ -498,6 +541,7 @@ async fn start_monitoring(
             semester,
             &course_codes,
             ntfy_topic,
+            phase,
             interval,
             &mut course_states,
         ),
@@ -511,6 +555,7 @@ async fn poll_courses(
     semester: &str,
     course_codes: &[String],
     ntfy_topic: &str,
+    phase: SelectionPhase,
     interval: u64,
     course_states: &mut HashMap<String, CourseVacancyState>,
 ) {
@@ -526,14 +571,10 @@ async fn poll_courses(
         println!("{}", "-".repeat(80));
 
         for course_code in course_codes {
-            match get_course_info_with_retry(client, semester, course_code, 3).await {
+            match get_course_info_with_retry(client, semester, course_code, phase, 3).await {
                 Ok(course) => {
                     let current_students: i32 = course.student_count;
-                    let Ok(limit) = course.student_limit.parse::<i32>() else {
-                        eprintln!("{course_code} | 人數上限格式錯誤，略過本次查詢");
-                        continue;
-                    };
-                    let has_vacancy = current_students < limit;
+                    let has_vacancy = course.capacity.is_vacant(current_students);
                     let vacancy_symbol = if has_vacancy {
                         "✅ 有空缺"
                     } else {
@@ -542,7 +583,11 @@ async fn poll_courses(
 
                     println!(
                         "{} | {} | 選課人數: {}/{} | {}",
-                        course_code, course.course_name, current_students, limit, vacancy_symbol
+                        course_code,
+                        course.course_name,
+                        current_students,
+                        course.student_limit,
+                        vacancy_symbol
                     );
 
                     // 獲取課程狀態
@@ -551,6 +596,13 @@ async fn poll_courses(
 
                     // 檢查是否需要發送通知
                     if has_vacancy {
+                        let contents = course.contents.trim();
+                        if !contents.is_empty() {
+                            println!("  備註: {contents}");
+                        }
+                        println!(
+                            "  提醒: 有空缺不代表符合修課資格（可能受班級或系所限制），請以學校系統為準。"
+                        );
                         // 如果有空缺
                         play_beep();
                         show_visual_alert(course_code);
@@ -560,14 +612,8 @@ async fn poll_courses(
                         // 檢查是否需要發送 ntfy 通知
                         if state.should_notify(now) {
                             let title = format!("🎓 {} 有空缺！", course_code);
-                            let message = format!(
-                                "課程名稱: {}\n上課時間: {}\n選課人數: {}/{}\n\n通知次數: {}/12",
-                                course.course_name,
-                                course.node,
-                                current_students,
-                                limit,
-                                state.notification_count + 1
-                            );
+                            let message =
+                                format_vacancy_message(&course, state.notification_count + 1);
 
                             match send_vacancy_notification(
                                 client,
@@ -592,10 +638,23 @@ async fn poll_courses(
                         if state.had_vacancy {
                             // 之前有空缺，現在沒有了，發送通知
                             let title = format!("❌ {} 已滿額", course_code);
-                            let message = format!(
-                                "課程名稱: {}\n上課時間: {}\n選課人數: {}/{}\n\n該課程已被選滿，請繼續關注其他時段",
-                                course.course_name, course.node, current_students, limit
+                            let node_display = if course.node.trim().is_empty() {
+                                "未提供"
+                            } else {
+                                course.node.trim()
+                            };
+                            let mut message = format!(
+                                "課程名稱: {}\n上課時間: {}\n選課人數: {}/{}\n",
+                                course.course_name,
+                                node_display,
+                                current_students,
+                                course.student_limit
                             );
+                            let contents = course.contents.trim();
+                            if !contents.is_empty() {
+                                message.push_str(&format!("備註: {contents}\n"));
+                            }
+                            message.push_str("\n該課程已被選滿，請繼續關注其他時段");
 
                             match send_notification_to(
                                 client,
@@ -650,16 +709,39 @@ async fn wait_interval(duration: Duration) {
 }
 
 /// 原始選課分析功能
-async fn run_original_analysis(file_path: String) -> anyhow::Result<()> {
+async fn run_original_analysis(
+    file_path: String,
+    cli_phase: Option<SelectionPhase>,
+) -> anyhow::Result<()> {
     let file_content = std::fs::read_to_string(&file_path)?;
-    let course_ids = extract_course_ids(&file_content);
+    let processed_html = preprocess_file_content(&file_content);
+    let page = parse_course_page_html(&processed_html);
+    let course_ids = page.all_course_ids();
+
+    let phase = if let Some(phase) = cli_phase {
+        println!("✓ 已指定分析階段: {}", phase.label());
+        phase
+    } else if page.has_cart_table {
+        println!(
+            "偵測到初選登記選課頁面（cartTable），預設使用初選人數上限（Restrict1）；若需改用加退選上限，請加上 --phase adddrop。"
+        );
+        SelectionPhase::Preregistration
+    } else {
+        select_phase(
+            None,
+            SelectionPhase::Preregistration,
+            "未偵測到初選登記頁面（cartTable），請選擇分析階段:",
+        )
+    };
+
     let client = http_client()?;
     let semester = get_semester(&client).await?;
 
-    let need_identity_extraction = course_ids.iter().any(|id| id.starts_with("PE"));
-    // Try to extract student identity from the HTML file for enhanced PE course calculations
+    let need_pe_identity = course_ids.iter().any(|id| id.starts_with("PE"));
+    let need_identity_extraction = need_pe_identity || page.has_wish_order();
+    // Try to extract student identity from the HTML file for PE limits and credit-limit checks.
     let student_identity = if need_identity_extraction {
-        match extract_student_identity(&file_content) {
+        match extract_student_identity(&processed_html) {
             Ok(identity) => {
                 println!(
                     "✓ 成功提取學生身份資訊: {} {} {}",
@@ -668,9 +750,10 @@ async fn run_original_analysis(file_path: String) -> anyhow::Result<()> {
                 Some(identity)
             }
             Err(err) => {
-                println!("⚠ 無法提取學生身份資訊，將使用一般計算方式計算體育課人數");
-                eprintln!("錯誤詳細: {}", err);
-
+                if need_pe_identity {
+                    println!("⚠ 無法提取學生身份資訊，將使用一般計算方式計算體育課人數");
+                    eprintln!("錯誤詳細: {}", err);
+                }
                 None
             }
         }
@@ -683,45 +766,186 @@ async fn run_original_analysis(file_path: String) -> anyhow::Result<()> {
         let _ = pb.update(1);
     };
 
-    // Use enhanced course fetching with student identity if available
-    let (mut safe_courses, mut unsafe_courses, unknown_courses) =
-        fetch_all_courses(course_ids, &client, &semester, student_identity, callback).await;
+    let (mut safe_courses, mut unsafe_courses, unknown_courses) = fetch_all_courses(
+        course_ids,
+        &client,
+        &semester,
+        student_identity.clone(),
+        phase,
+        callback,
+    )
+    .await;
 
-    for course in unknown_courses {
-        eprint!("\n警告: 查無課程資料，課程代碼: {}", course);
+    for (course_id, err) in &unknown_courses {
+        eprint!("\n警告: 無法取得課程資料 {course_id}: {err}");
     }
     println!();
 
-    unsafe_courses.sort_by(|a, b| b.choice_rate.partial_cmp(&a.choice_rate).unwrap());
-    safe_courses.sort_by(|a, b| b.choice_rate.partial_cmp(&a.choice_rate).unwrap());
+    if page.has_wish_order() {
+        let all_courses: Vec<&Course> = safe_courses.iter().chain(unsafe_courses.iter()).collect();
+        let course_map: HashMap<String, &Course> = all_courses
+            .iter()
+            .map(|&c| (c.course_id.clone(), c))
+            .collect();
+        let show_estimate = phase == SelectionPhase::Preregistration;
 
-    let mut safe_part_table = Table::new(&safe_courses);
-    let mut unsafe_part_table = Table::new(&unsafe_courses);
+        let wish_rows: Vec<WishCourseRow> = page
+            .wishes
+            .iter()
+            .filter_map(|w| {
+                let course = course_map.get(&w.course_id)?;
+                Some(WishCourseRow::from_course(w.rank, course, show_estimate))
+            })
+            .collect();
+        let hide_classroom = wish_rows.iter().all(|r| r.class_room_no.is_empty());
 
-    if unsafe_courses.iter().all(|c| c.class_room_no.is_empty())
-        && safe_courses.iter().all(|c| c.class_room_no.is_empty())
-    {
-        safe_part_table.with(Remove::column(Columns::one(6)));
-        unsafe_part_table.with(Remove::column(Columns::one(6)));
-    }
+        let mut table = Table::new(&wish_rows);
+        if !show_estimate {
+            table.with(Remove::column(Columns::one(13)));
+        }
+        if hide_classroom {
+            table.with(Remove::column(Columns::one(7)));
+        }
+        table
+            .modify(Segment::all(), Alignment::center())
+            .with(Style::ascii_rounded())
+            .with(Panel::header(format!(
+                "{}學年期 選課志願序分析結果（{}）",
+                semester,
+                phase.label()
+            )));
+        println!("{table}");
 
-    if !safe_courses.is_empty() {
-        let len = unsafe_courses.len() + 1;
+        if show_estimate {
+            println!("\n說明：");
+            println!(
+                "- 對手志願序不公開，「志願序估計(%)」是依三種假設情境（1–6 志願均勻、1–4 志願均勻、前重權重 4:3:2:1:1:1）計算的區間，僅供參考。"
+            );
+            println!("- 此估計未計入你自己的衝堂結果（較高志願中選導致較低志願略過）。");
+            println!("- 「選上機率(%)[忽略志願序]」為未考慮志願順序的單純比例估算。");
+        }
+
+        if !page.pre_assigned.is_empty() {
+            println!("\n【已預排課程（不需志願）】");
+            for pre in &page.pre_assigned {
+                if let Some(course) = course_map.get(&pre.course_id) {
+                    let node_display = if course.node.trim().is_empty() {
+                        "未提供"
+                    } else {
+                        course.node.trim()
+                    };
+                    println!(
+                        "- {} {} | 節次: {} | 學分: {}",
+                        pre.course_id, course.course_name, node_display, course.course_times
+                    );
+                } else {
+                    println!(
+                        "- {} {} | 查詢失敗，未納入衝堂與學分計算",
+                        pre.course_id, pre.name
+                    );
+                }
+            }
+        }
+
+        let advice = find_order_advice(&page.wishes, &course_map);
+        if !advice.is_empty() {
+            println!("\n【志願順序提醒】");
+            for item in &advice {
+                let ranks = item
+                    .ahead_of_ranks
+                    .iter()
+                    .map(|r| r.to_string())
+                    .collect::<Vec<_>>()
+                    .join("、");
+                println!(
+                    "- 志願 {} {} {} 目前不限人數或未超額，排在超額課程（志願 {}）之前；依目前人數往後移通常不會影響該課錄取。",
+                    item.rank, item.course_id, item.course_name, ranks
+                );
+            }
+        }
+
+        let conflicts = find_conflicts(&page.pre_assigned, &page.wishes, &course_map);
+        if !conflicts.is_empty() {
+            println!("\n【衝堂檢查】");
+            for pair in &conflicts {
+                let explanation = match (&pair.first, &pair.second) {
+                    (ConflictItem::PreAssigned { .. }, ConflictItem::Wish { .. }) => {
+                        "已預排課程固定存在，該志願與其衝堂而無法同時選上（將略過）"
+                    }
+                    (ConflictItem::Wish { .. }, ConflictItem::Wish { .. }) => {
+                        "若較高志願中選，較低志願將因衝堂而略過"
+                    }
+                    _ => "兩門已預排課程時段重疊，請以學校系統為準",
+                };
+                println!(
+                    "- {} 與 {} 衝堂（共同節次: {}）— {}",
+                    pair.first.display_label(),
+                    pair.second.display_label(),
+                    pair.shared_periods.join(", "),
+                    explanation
+                );
+            }
+        }
+
+        let credits = compute_best_case_credits(&page.pre_assigned, &page.wishes, &course_map);
+        println!("\n【最佳情況學分試算】");
+        println!(
+            "依序全部志願皆中選（衝堂略過）並計入已預排課程：共 {} 學分（已預排 {} + 志願 {}）",
+            format_credits(credits.total_credits),
+            format_credits(credits.pre_assigned_credits),
+            format_credits(credits.wish_credits)
+        );
+        if !credits.skipped_conflicts.is_empty() {
+            println!("試算時因衝堂略過：{}", credits.skipped_conflicts.join("、"));
+        }
+        if !credits.missing_courses.is_empty() {
+            println!(
+                "注意：以下課程查詢失敗，未計入學分試算：{}",
+                credits.missing_courses.join("、")
+            );
+        }
+        if !credits.unparseable_credits.is_empty() {
+            println!(
+                "注意：以下課程學分格式無法解析，未計入總和：{}",
+                credits.unparseable_credits.join("、")
+            );
+        }
+        if let Some(note) = credit_limit_note(credits.total_credits, student_identity.as_ref()) {
+            println!("{note}");
+        }
+    } else {
+        unsafe_courses.sort_by(|a, b| b.choice_rate.total_cmp(&a.choice_rate));
+        safe_courses.sort_by(|a, b| b.choice_rate.total_cmp(&a.choice_rate));
+
+        let mut safe_part_table = Table::new(&safe_courses);
+        let mut unsafe_part_table = Table::new(&unsafe_courses);
+
+        if unsafe_courses.iter().all(|c| c.class_room_no.is_empty())
+            && safe_courses.iter().all(|c| c.class_room_no.is_empty())
+        {
+            safe_part_table.with(Remove::column(Columns::one(6)));
+            unsafe_part_table.with(Remove::column(Columns::one(6)));
+        }
+
+        if !safe_courses.is_empty() {
+            let len = unsafe_courses.len() + 1;
+            unsafe_part_table
+                .with(Concat::vertical(safe_part_table))
+                .with(Modify::new(Cell::new(len, 0)).with("以下課程皆會選上，無須考慮位置"))
+                .modify((len, 0), Span::column(99));
+        }
+
         unsafe_part_table
-            .with(Concat::vertical(safe_part_table))
-            .with(Modify::new(Cell::new(len, 0)).with("以下課程皆會選上，無須考慮位置"))
-            .modify((len, 0), Span::column(99));
+            .modify(Segment::all(), Alignment::center())
+            .with(Style::ascii_rounded())
+            .with(Panel::header(format!(
+                "{}學年期 選課志願序分析結果如下（{}）",
+                semester,
+                phase.label()
+            )));
+
+        println!("{}", unsafe_part_table);
     }
-
-    unsafe_part_table
-        .modify(Segment::all(), Alignment::center())
-        .with(Style::ascii_rounded())
-        .with(Panel::header(format!(
-            "{}學年期 選課志願序分析結果如下",
-            semester
-        )));
-
-    println!("{}", unsafe_part_table);
 
     // 等待用戶按Enter後返回主選單
     let _ = read_input("\n按 Enter 鍵返回主選單...");
@@ -754,14 +978,14 @@ async fn main() {
                     }
                 };
 
-                if let Err(e) = run_original_analysis(file_path).await {
+                if let Err(e) = run_original_analysis(file_path, args.phase).await {
                     eprintln!("分析失敗: {e}");
                 }
                 // 執行完畢後會自動返回主選單
             }
             2 => {
                 // 課程監測功能
-                if let Err(e) = monitor_courses().await {
+                if let Err(e) = monitor_courses(args.phase).await {
                     eprintln!("監測失敗: {e}");
                 }
                 // 執行完畢後會自動返回主選單
