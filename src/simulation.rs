@@ -22,7 +22,10 @@ pub const MAX_PE_COURSES: usize = 1;
 
 const MAX_IMPROVEMENT_ROUNDS: usize = 5;
 const REGRET_TOL_PCT: f64 = 0.02;
-const REGRET_TOL_CREDITS: f64 = 0.1;
+/// Worst-case credit regrets closer than this are treated as equal: the scenarios are
+/// assumptions, so a one-applicant change must not flip the suggestion.
+const REGRET_TOL_CREDITS: f64 = 0.5;
+const MEAN_TOL_CREDITS: f64 = 0.1;
 const SACRIFICE_THRESHOLD_PCT: f64 = 0.10;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -977,6 +980,15 @@ fn select_best_candidate(
     }
     survivors = filter_by_minimax_regret(&survivors, evals, REGRET_TOL_CREDITS, |m| m.2);
 
+    // Orders with a similar worst case can still differ a lot in the other scenarios:
+    // keep only those close to the best mean credits so a dominated order never wins.
+    let mean_credits = |i: usize| evals[i].scenarios.iter().map(|m| m.2).sum::<f64>() / 3.0;
+    let best_mean = survivors
+        .iter()
+        .map(|&i| mean_credits(i))
+        .fold(f64::NEG_INFINITY, f64::max);
+    survivors.retain(|&i| mean_credits(i) >= best_mean - MEAN_TOL_CREDITS - 1e-12);
+
     if let Some(&orig_idx) = survivors
         .iter()
         .find(|&&i| evals[i].order == original_order)
@@ -1577,6 +1589,14 @@ mod tests {
             .map(|s| s.avg_credits)
             .fold(f64::INFINITY, f64::min);
         assert!(best_worst_cr + 0.1 >= orig_worst_cr);
+
+        // Starting with the backup English course 2nd, the suggestion must not settle for an
+        // order that the fixture order matches or beats in every scenario.
+        let backup_second = [0, 4, 1, 2, 3, 5, 6, 7].map(|i: usize| wishes[i].clone());
+        let ctx3 = SimulationContext::new(&backup_second, &pre, &map, Some(&id), DEFAULT_TRIALS);
+        let cmp_backup = compare_wish_orders(&ctx3, 0, &[]);
+        let mean = |e: &OrderEval| e.scenarios.iter().map(|s| s.avg_credits).sum::<f64>() / 3.0;
+        assert!(mean(&cmp_backup.best) + 0.15 >= mean(&cmp_no_need.original));
 
         // When favourite conflicts with the needed group and starts behind it, promoting the
         // favourite drops needed-group probability and that drop appears as the first sacrifice.
