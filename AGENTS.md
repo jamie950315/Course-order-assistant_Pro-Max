@@ -7,7 +7,7 @@ Preserve both analysis and monitoring.
 
 - README.md retains the upstream project introduction, analysis tutorial, official downloads, issue tracker and Star History. Keep monitoring details in docs/monitoring.md and link to it from the README.
 - The monitoring guide is the single source for setup, delivery rules, privacy, test-version migration and verification commands. Do not reintroduce duplicate backup READMEs or obsolete feature/release notes.
-- Use official repository release links and actual published assets. Do not substitute fork downloads, invent release versions or claim mobile delivery based only on server-side tests.
+- README download links point to this fork's latest release (`https://github.com/jamie950315/Course-order-assistant_Pro-Max/releases/latest`) using actual published asset filenames. Keep a visible credit and link to upstream (`NTUST-Tool/Course-order-assistant`), keep Issues links pointing upstream (issues are disabled on this fork), and note that features newer than the latest published release require building from source. Do not invent release versions or claim mobile delivery based only on server-side tests.
 - Preserve upstream tutorial images. Unreferenced fork screenshots have not been removed or adopted as current monitoring instructions.
 
 ## Dependencies and verification

@@ -11,15 +11,17 @@
 
 現在就下載體驗吧
 
-> 有任何問題歡迎在 [Issues](https://github.com/NTUST-Tool/Course-order-assistant/issues) 提出，我有看到就會盡量回覆
+> 有任何問題歡迎在 [Issues](https://github.com/NTUST-Tool/Course-order-assistant/issues) 提出（本分支未開啟 Issues），我有看到就會盡量回覆
+>
+> 本分支修改自上游專案 [NTUST-Tool/Course-order-assistant](https://github.com/NTUST-Tool/Course-order-assistant)。
 
 ### 下載連結：
 
 | Windows | Linux | macOS Apple Silicon |
 |:---:|:---:|:---:|
-| [下載](https://github.com/NTUST-Tool/Course-order-assistant/releases/latest/download/Course-order-assistant.exe) | [下載](https://github.com/NTUST-Tool/Course-order-assistant/releases/latest/download/Course-order-assistant-linux.zip) | [下載](https://github.com/NTUST-Tool/Course-order-assistant/releases/latest/download/Course-order-assistant-macos-arm64.zip) |
+| [下載](https://github.com/jamie950315/Course-order-assistant_Pro-Max/releases/latest/download/Course-order-assistant.exe) | [下載](https://github.com/jamie950315/Course-order-assistant_Pro-Max/releases/latest/download/Course-order-assistant-linux.zip) | [下載](https://github.com/jamie950315/Course-order-assistant_Pro-Max/releases/latest/download/Course-order-assistant-macos-arm64.zip) |
 
-其他平台與各版本提供的檔案，請查看[官方發布頁](https://github.com/NTUST-Tool/Course-order-assistant/releases/latest)，以該頁實際附件為準。若下載版本尚未提供主選單或監測功能，可參考[從原始碼執行](docs/monitoring.md#從原始碼執行)。
+其他平台與各版本提供的檔案，請查看[本分支發布頁](https://github.com/jamie950315/Course-order-assistant_Pro-Max/releases/latest)，以該頁實際附件為準。最新發布版之後才加入的功能需自行編譯，請參考[從原始碼執行](docs/monitoring.md#從原始碼執行)。
 
 ## 使用教學
 
