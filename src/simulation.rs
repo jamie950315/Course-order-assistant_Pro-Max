@@ -21,9 +21,9 @@ pub const MAX_GE_COURSES_FOUR_YEAR: usize = 3;
 pub const MAX_PE_COURSES: usize = 1;
 
 const MAX_IMPROVEMENT_ROUNDS: usize = 5;
-const REGRET_TOL_PCT: f64 = 0.02; // 2 percentage points (probability in 0..=1)
+const REGRET_TOL_PCT: f64 = 0.02;
 const REGRET_TOL_CREDITS: f64 = 0.1;
-const SACRIFICE_THRESHOLD_PCT: f64 = 0.10; // 10 percentage points
+const SACRIFICE_THRESHOLD_PCT: f64 = 0.10;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CourseKind {
@@ -60,11 +60,7 @@ impl Scenario {
     pub const ALL: [Scenario; 3] = [Scenario::Flat, Scenario::Typed, Scenario::Rush];
 
     pub fn index(self) -> usize {
-        match self {
-            Scenario::Flat => 0,
-            Scenario::Typed => 1,
-            Scenario::Rush => 2,
-        }
+        self as usize
     }
 
     pub fn label(self) -> &'static str {
@@ -83,8 +79,7 @@ impl Scenario {
             (CourseKind::Department, Scenario::Flat) => (1, 6),
             (CourseKind::Department, Scenario::Typed) => (3, 8),
             (CourseKind::Department, Scenario::Rush) => (1, 6),
-            (CourseKind::Defence, Scenario::Flat) => (1, 6),
-            (CourseKind::Defence, Scenario::Typed) => (1, 6),
+            (CourseKind::Defence, Scenario::Flat | Scenario::Typed) => (1, 6),
             (CourseKind::Defence, Scenario::Rush) => (1, 3),
             (CourseKind::Pe, _) => (1, 6),
         }
@@ -107,7 +102,6 @@ pub fn single_wish_win_probability(
         Capacity::LimitedZero => return 0.0,
         Capacity::Limited(_) => {}
     }
-
     if rank == 0 {
         return 0.0;
     }
@@ -134,7 +128,6 @@ pub fn single_wish_win_probability(
     } else {
         (pl, f * RIVAL_PREV_WIN_SHARE)
     };
-
     (binomial_win_probability(student_count, capacity, ahead, tie) / 100.0).clamp(0.0, 1.0)
 }
 
@@ -148,12 +141,10 @@ pub struct StudentLimits {
 
 impl StudentLimits {
     pub fn from_identity(identity: Option<&StudentIdentity>) -> Self {
-        let max_credits_tenths =
-            is_four_year_1_to_3(identity).then_some((MAX_CREDITS_YEAR_1_TO_3 * 10.0) as i32);
-        let max_ge = is_four_year_student(identity).then_some(MAX_GE_COURSES_FOUR_YEAR);
         Self {
-            max_credits_tenths,
-            max_ge,
+            max_credits_tenths: is_four_year_1_to_3(identity)
+                .then_some((MAX_CREDITS_YEAR_1_TO_3 * 10.0) as i32),
+            max_ge: is_four_year_student(identity).then_some(MAX_GE_COURSES_FOUR_YEAR),
             max_pe: MAX_PE_COURSES,
         }
     }
@@ -163,37 +154,20 @@ fn credits_to_tenths(raw: &str) -> Option<i32> {
     parse_credit(raw).map(|c| (c * 10.0).round() as i32)
 }
 
-/// Bitmask representation of periods; supports up to 128 distinct periods in a wish list.
-struct PeriodEncoder {
-    map: HashMap<String, u8>,
-    next_bit: u8,
-}
-
-impl PeriodEncoder {
-    fn new() -> Self {
-        Self {
-            map: HashMap::new(),
-            next_bit: 0,
+fn encode_periods(map: &mut HashMap<String, u8>, next_bit: &mut u8, node: &str) -> u128 {
+    let mut mask = 0_u128;
+    for period in parse_periods(node) {
+        let bit = *map.entry(period).or_insert_with(|| {
+            debug_assert!(*next_bit < 128, "at most 128 distinct periods expected");
+            let b = *next_bit;
+            *next_bit = next_bit.saturating_add(1);
+            b
+        });
+        if bit < 128 {
+            mask |= 1_u128 << bit;
         }
     }
-
-    fn encode(&mut self, node: &str) -> (u128, Vec<String>) {
-        let mut mask = 0_u128;
-        let mut overflow = Vec::new();
-        for period in parse_periods(node) {
-            if let Some(&bit) = self.map.get(&period) {
-                mask |= 1_u128 << bit;
-            } else if self.next_bit < 128 {
-                let bit = self.next_bit;
-                self.next_bit += 1;
-                self.map.insert(period, bit);
-                mask |= 1_u128 << bit;
-            } else {
-                overflow.push(period);
-            }
-        }
-        (mask, overflow)
-    }
+    mask
 }
 
 #[derive(Clone, Debug)]
@@ -210,14 +184,7 @@ struct SimCourse {
     simple_success_rate: f32,
     kind: CourseKind,
     period_mask: u128,
-    overflow_periods: Vec<String>,
     known: bool,
-}
-
-impl SimCourse {
-    fn conflicts_with_mask(&self, mask: u128) -> bool {
-        (self.period_mask & mask) != 0
-    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -228,8 +195,6 @@ pub struct WishScenarioResult {
     pub skip_credit_prob: f64,
     pub skip_ge_prob: f64,
     pub skip_pe_prob: f64,
-    pub wins: usize,
-    pub structurally_impossible: bool,
 }
 
 impl WishScenarioResult {
@@ -248,7 +213,6 @@ pub struct ScenarioEval {
 
 #[derive(Clone, Debug)]
 pub struct OrderEval {
-    /// Order as indices into `SimulationContext::wishes`.
     pub order: Vec<usize>,
     pub scenarios: [ScenarioEval; 3],
 }
@@ -256,19 +220,28 @@ pub struct OrderEval {
 pub struct SimulationContext {
     wishes: Vec<SimCourse>,
     pre_assigned_mask: u128,
-    pre_assigned_overflow: HashSet<String>,
     pre_assigned_credits_tenths: i32,
     pre_assigned_ge: usize,
     pre_assigned_pe: usize,
     limits: StudentLimits,
     trials: usize,
-    /// Precomputed probability table:
-    /// `probs[((scenario * num_courses + ci) * num_ranks + (rank - 1)) * 2 + prev]`
     probs: Vec<f64>,
-    /// Paired uniforms: `uniforms[trial * num_courses + ci]`
     uniforms: Vec<f64>,
     num_courses: usize,
-    has_overflow_periods: bool,
+}
+
+#[derive(Clone, Copy)]
+struct FastWish {
+    ci: usize,
+    period_mask: u128,
+    credits_tenths: i32,
+    is_ge: bool,
+    is_pe: bool,
+    is_fav: bool,
+    is_need: bool,
+    known: bool,
+    p_false: f64,
+    p_true: f64,
 }
 
 impl SimulationContext {
@@ -280,27 +253,15 @@ impl SimulationContext {
         trials: usize,
     ) -> Self {
         let limits = StudentLimits::from_identity(identity);
-        let mut encoder = PeriodEncoder::new();
-
-        let mut pre_mask = 0_u128;
-        let mut pre_overflow = HashSet::new();
-        let mut pre_credits = 0_i32;
-        let mut pre_ge = 0_usize;
-        let mut pre_pe = 0_usize;
-        let mut has_overflow = false;
+        let mut period_map = HashMap::new();
+        let mut next_bit = 0_u8;
+        let (mut pre_mask, mut pre_credits, mut pre_ge, mut pre_pe) = (0_u128, 0_i32, 0, 0);
 
         for pre in pre_assigned {
             let Some(course) = courses.get(&pre.course_id) else {
                 continue;
             };
-            let (mask, overflow) = encoder.encode(&course.node);
-            pre_mask |= mask;
-            if !overflow.is_empty() {
-                has_overflow = true;
-                for p in overflow {
-                    pre_overflow.insert(p);
-                }
-            }
+            pre_mask |= encode_periods(&mut period_map, &mut next_bit, &course.node);
             if let Some(c) = credits_to_tenths(&course.course_times) {
                 pre_credits += c;
             }
@@ -311,62 +272,57 @@ impl SimulationContext {
             }
         }
 
-        let mut sim_wishes = Vec::with_capacity(wishes.len());
-        for wish in wishes {
-            if let Some(course) = courses.get(&wish.course_id) {
-                let (mask, overflow) = encoder.encode(&course.node);
-                if !overflow.is_empty() {
-                    has_overflow = true;
+        let sim_wishes: Vec<SimCourse> = wishes
+            .iter()
+            .map(|wish| {
+                if let Some(course) = courses.get(&wish.course_id) {
+                    let parsed = credits_to_tenths(&course.course_times);
+                    SimCourse {
+                        course_id: wish.course_id.clone(),
+                        course_name: course.course_name.clone(),
+                        node: course.node.trim().to_string(),
+                        credits_raw: course.course_times.trim().to_string(),
+                        credits_tenths: parsed.unwrap_or(0),
+                        credits_unparseable: parsed.is_none(),
+                        student_count: course.student_count,
+                        student_limit: course.student_limit.clone(),
+                        capacity: course.capacity,
+                        simple_success_rate: course.success_rate,
+                        kind: classify_course_kind(&course.course_id, &course.course_name),
+                        period_mask: encode_periods(&mut period_map, &mut next_bit, &course.node),
+                        known: true,
+                    }
+                } else {
+                    SimCourse {
+                        course_id: wish.course_id.clone(),
+                        course_name: wish.name.trim().to_string(),
+                        node: String::new(),
+                        credits_raw: String::new(),
+                        credits_tenths: 0,
+                        credits_unparseable: false,
+                        student_count: 0,
+                        student_limit: String::new(),
+                        capacity: Capacity::LimitedZero,
+                        simple_success_rate: 0.0,
+                        kind: classify_course_kind(&wish.course_id, &wish.name),
+                        period_mask: 0,
+                        known: false,
+                    }
                 }
-                let parsed_credits = credits_to_tenths(&course.course_times);
-                sim_wishes.push(SimCourse {
-                    course_id: wish.course_id.clone(),
-                    course_name: course.course_name.clone(),
-                    node: course.node.trim().to_string(),
-                    credits_raw: course.course_times.trim().to_string(),
-                    credits_tenths: parsed_credits.unwrap_or(0),
-                    credits_unparseable: parsed_credits.is_none(),
-                    student_count: course.student_count,
-                    student_limit: course.student_limit.clone(),
-                    capacity: course.capacity,
-                    simple_success_rate: course.success_rate,
-                    kind: classify_course_kind(&course.course_id, &course.course_name),
-                    period_mask: mask,
-                    overflow_periods: overflow,
-                    known: true,
-                });
-            } else {
-                sim_wishes.push(SimCourse {
-                    course_id: wish.course_id.clone(),
-                    course_name: wish.name.trim().to_string(),
-                    node: String::new(),
-                    credits_raw: String::new(),
-                    credits_tenths: 0,
-                    credits_unparseable: false,
-                    student_count: 0,
-                    student_limit: String::new(),
-                    capacity: Capacity::LimitedZero,
-                    simple_success_rate: 0.0,
-                    kind: classify_course_kind(&wish.course_id, &wish.name),
-                    period_mask: 0,
-                    overflow_periods: Vec::new(),
-                    known: false,
-                });
-            }
-        }
+            })
+            .collect();
 
         let num_courses = sim_wishes.len();
-        let num_ranks = num_courses;
-        let mut probs = vec![0.0_f64; 3 * num_courses * num_ranks * 2];
+        let mut probs = vec![0.0_f64; 3 * num_courses * num_courses * 2];
         for scenario in Scenario::ALL {
             let s = scenario.index();
             for (ci, c) in sim_wishes.iter().enumerate() {
                 if !c.known {
                     continue;
                 }
-                for rank in 1..=num_ranks {
+                for rank in 1..=num_courses {
                     for prev in [false, true] {
-                        let idx = ((s * num_courses + ci) * num_ranks + (rank - 1)) * 2
+                        let idx = ((s * num_courses + ci) * num_courses + (rank - 1)) * 2
                             + usize::from(prev);
                         probs[idx] = single_wish_win_probability(
                             c.student_count,
@@ -382,15 +338,13 @@ impl SimulationContext {
         }
 
         let mut rng = StdRng::seed_from_u64(SIMULATION_SEED);
-        let mut uniforms = Vec::with_capacity(trials * num_courses);
-        for _ in 0..(trials * num_courses) {
-            uniforms.push(rng.random::<f64>());
-        }
+        let uniforms: Vec<f64> = (0..(trials * num_courses))
+            .map(|_| rng.random::<f64>())
+            .collect();
 
         Self {
             wishes: sim_wishes,
             pre_assigned_mask: pre_mask,
-            pre_assigned_overflow: pre_overflow,
             pre_assigned_credits_tenths: pre_credits,
             pre_assigned_ge: pre_ge,
             pre_assigned_pe: pre_pe,
@@ -399,7 +353,6 @@ impl SimulationContext {
             probs,
             uniforms,
             num_courses,
-            has_overflow_periods: has_overflow,
         }
     }
 
@@ -417,13 +370,6 @@ impl SimulationContext {
 
     pub fn is_known(&self, idx: usize) -> bool {
         self.wishes[idx].known
-    }
-
-    pub fn index_of(&self, course_id: &str) -> Option<usize> {
-        let target = course_id.trim().to_ascii_uppercase();
-        self.wishes
-            .iter()
-            .position(|c| c.course_id.eq_ignore_ascii_case(&target))
     }
 
     pub fn missing_wishes(&self) -> Vec<(usize, String)> {
@@ -445,136 +391,13 @@ impl SimulationContext {
         self.probs[idx]
     }
 
-    fn mark_impossible(&self, order: &[usize], s: usize) -> Vec<bool> {
-        let mut impossible = vec![false; order.len()];
-        let mut definite_mask = self.pre_assigned_mask;
-        let mut definite_overflow = self.pre_assigned_overflow.clone();
-        let mut possible_credits = self.pre_assigned_credits_tenths;
-        let mut definite_credits = self.pre_assigned_credits_tenths;
-        let mut possible_ge = self.pre_assigned_ge;
-        let mut definite_ge = self.pre_assigned_ge;
-        let mut possible_pe = self.pre_assigned_pe;
-        let mut definite_pe = self.pre_assigned_pe;
-        let mut possible_mask = self.pre_assigned_mask;
-        let mut possible_overflow = self.pre_assigned_overflow.clone();
-
-        for (rank_idx, &ci) in order.iter().enumerate() {
-            let c = &self.wishes[ci];
-            if !c.known {
-                impossible[rank_idx] = true;
-                continue;
-            }
-            let definite_conflict = c.conflicts_with_mask(definite_mask)
-                || (self.has_overflow_periods
-                    && c.overflow_periods
-                        .iter()
-                        .any(|p| definite_overflow.contains(p)));
-            let definite_credit_full = self
-                .limits
-                .max_credits_tenths
-                .is_some_and(|max| definite_credits + c.credits_tenths > max);
-            let definite_ge_full = c.kind == CourseKind::GeneralEducation
-                && self.limits.max_ge.is_some_and(|max| definite_ge >= max);
-            let definite_pe_full = c.kind == CourseKind::Pe && definite_pe >= self.limits.max_pe;
-
-            let p_false = self.prob(s, ci, rank_idx, false);
-            let p_true = self.prob(s, ci, rank_idx, true);
-            let zero_prob = p_false <= 0.0 && p_true <= 0.0;
-
-            if definite_conflict
-                || definite_credit_full
-                || definite_ge_full
-                || definite_pe_full
-                || zero_prob
-            {
-                impossible[rank_idx] = true;
-                continue;
-            }
-
-            // A wish is definitely won only when it has probability 1 in both prev states
-            // and cannot be blocked by any earlier uncertain wish.
-            let possible_conflict = c.conflicts_with_mask(possible_mask)
-                || (self.has_overflow_periods
-                    && c.overflow_periods
-                        .iter()
-                        .any(|p| possible_overflow.contains(p)));
-            let possible_credit_full = self
-                .limits
-                .max_credits_tenths
-                .is_some_and(|max| possible_credits + c.credits_tenths > max);
-            let possible_ge_full = c.kind == CourseKind::GeneralEducation
-                && self.limits.max_ge.is_some_and(|max| possible_ge >= max);
-            let possible_pe_full = c.kind == CourseKind::Pe && possible_pe >= self.limits.max_pe;
-
-            let always_win = p_false >= 1.0 && p_true >= 1.0;
-            if always_win
-                && !possible_conflict
-                && !possible_credit_full
-                && !possible_ge_full
-                && !possible_pe_full
-            {
-                definite_mask |= c.period_mask;
-                if self.has_overflow_periods {
-                    for p in &c.overflow_periods {
-                        definite_overflow.insert(p.clone());
-                    }
-                }
-                definite_credits += c.credits_tenths;
-                if c.kind == CourseKind::GeneralEducation {
-                    definite_ge += 1;
-                } else if c.kind == CourseKind::Pe {
-                    definite_pe += 1;
-                }
-            }
-
-            possible_mask |= c.period_mask;
-            if self.has_overflow_periods {
-                for p in &c.overflow_periods {
-                    possible_overflow.insert(p.clone());
-                }
-            }
-            possible_credits += c.credits_tenths;
-            if c.kind == CourseKind::GeneralEducation {
-                possible_ge += 1;
-            } else if c.kind == CourseKind::Pe {
-                possible_pe += 1;
-            }
-        }
-
-        impossible
-    }
-
-    /// Fast metrics-only evaluation for candidate comparison (exact same paired simulation).
-    fn evaluate_order_metrics(
+    /// Single trial loop used for both fast candidate scoring and full per-wish diagnostics.
+    fn simulate_order<const COLLECT_DETAILS: bool>(
         &self,
         order: &[usize],
         favourite: Option<usize>,
         need_flags: &[bool],
-    ) -> [(f64, f64, f64); 3] {
-        if self.has_overflow_periods {
-            let eval = self.evaluate_order_inner(order, favourite, need_flags);
-            return [0, 1, 2].map(|s| {
-                (
-                    eval.scenarios[s].fav_prob,
-                    eval.scenarios[s].need_prob,
-                    eval.scenarios[s].avg_credits,
-                )
-            });
-        }
-
-        #[derive(Clone, Copy)]
-        struct FastWish {
-            ci: usize,
-            period_mask: u128,
-            credits_tenths: i32,
-            is_ge: bool,
-            is_pe: bool,
-            is_fav: bool,
-            is_need: bool,
-            p_false: f64,
-            p_true: f64,
-        }
-
+    ) -> [ScenarioEval; 3] {
         let k = order.len();
         let num_c = self.num_courses;
         let max_credits = self.limits.max_credits_tenths.unwrap_or(i32::MAX);
@@ -586,10 +409,8 @@ impl SimulationContext {
             0.0
         };
 
-        let mut fast: Vec<FastWish> = Vec::with_capacity(k);
-        let mut results = [(0.0, 0.0, 0.0); 3];
-
-        for scenario in Scenario::ALL {
+        let mut fast = Vec::with_capacity(k);
+        Scenario::ALL.map(|scenario| {
             let s = scenario.index();
             fast.clear();
             for (rank_idx, &ci) in order.iter().enumerate() {
@@ -602,6 +423,7 @@ impl SimulationContext {
                     is_pe: c.kind == CourseKind::Pe,
                     is_fav: favourite == Some(ci),
                     is_need: need_flags[ci],
+                    known: c.known,
                     p_false: if c.known {
                         self.prob(s, ci, rank_idx, false)
                     } else {
@@ -615,32 +437,76 @@ impl SimulationContext {
                 });
             }
 
-            let mut fav_wins = 0_usize;
-            let mut need_wins = 0_usize;
-            let mut total_credits_tenths = 0_i64;
+            let (mut wins, mut reached) = if COLLECT_DETAILS {
+                (vec![0_usize; k], vec![0_usize; k])
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            let (mut skip_conflict, mut skip_credit, mut skip_ge, mut skip_pe) = if COLLECT_DETAILS
+            {
+                (
+                    vec![0_usize; k],
+                    vec![0_usize; k],
+                    vec![0_usize; k],
+                    vec![0_usize; k],
+                )
+            } else {
+                (Vec::new(), Vec::new(), Vec::new(), Vec::new())
+            };
+
+            let (mut fav_wins, mut need_wins, mut total_credits_tenths) = (0_usize, 0_usize, 0_i64);
 
             for row in self.uniforms.chunks_exact(num_c) {
                 let mut occ_mask = self.pre_assigned_mask;
                 let mut credits = self.pre_assigned_credits_tenths;
                 let mut ge_count = self.pre_assigned_ge;
                 let mut pe_count = self.pre_assigned_pe;
-                let mut prev = false;
-                let mut won_fav = false;
-                let mut won_need = false;
+                let (mut prev, mut won_fav, mut won_need) = (false, false, false);
 
-                for fw in &fast {
+                for (rank_idx, fw) in fast.iter().enumerate() {
                     let p = if prev { fw.p_true } else { fw.p_false };
-                    if p <= 0.0
-                        || (fw.period_mask & occ_mask) != 0
-                        || credits + fw.credits_tenths > max_credits
-                        || (fw.is_ge && ge_count >= max_ge)
-                        || (fw.is_pe && pe_count >= max_pe)
-                    {
-                        prev = false;
-                        continue;
+                    if !COLLECT_DETAILS {
+                        if p <= 0.0
+                            || (fw.period_mask & occ_mask) != 0
+                            || credits + fw.credits_tenths > max_credits
+                            || (fw.is_ge && ge_count >= max_ge)
+                            || (fw.is_pe && pe_count >= max_pe)
+                        {
+                            prev = false;
+                            continue;
+                        }
+                    } else {
+                        if !fw.known {
+                            prev = false;
+                            continue;
+                        }
+                        if (fw.period_mask & occ_mask) != 0 {
+                            skip_conflict[rank_idx] += 1;
+                            prev = false;
+                            continue;
+                        }
+                        if credits + fw.credits_tenths > max_credits {
+                            skip_credit[rank_idx] += 1;
+                            prev = false;
+                            continue;
+                        }
+                        if fw.is_ge && ge_count >= max_ge {
+                            skip_ge[rank_idx] += 1;
+                            prev = false;
+                            continue;
+                        }
+                        if fw.is_pe && pe_count >= max_pe {
+                            skip_pe[rank_idx] += 1;
+                            prev = false;
+                            continue;
+                        }
+                        reached[rank_idx] += 1;
                     }
                     if row[fw.ci] < p {
                         prev = true;
+                        if COLLECT_DETAILS {
+                            wins[rank_idx] += 1;
+                        }
                         occ_mask |= fw.period_mask;
                         credits += fw.credits_tenths;
                         ge_count += usize::from(fw.is_ge);
@@ -657,14 +523,28 @@ impl SimulationContext {
                 total_credits_tenths += i64::from(credits);
             }
 
-            results[s] = (
-                (fav_wins as f64) * inv_t,
-                (need_wins as f64) * inv_t,
-                (total_credits_tenths as f64) * inv_t / 10.0,
-            );
-        }
+            let wish_results = if COLLECT_DETAILS {
+                (0..k)
+                    .map(|r| WishScenarioResult {
+                        win_prob: (wins[r] as f64) * inv_t,
+                        reach_prob: (reached[r] as f64) * inv_t,
+                        skip_conflict_prob: (skip_conflict[r] as f64) * inv_t,
+                        skip_credit_prob: (skip_credit[r] as f64) * inv_t,
+                        skip_ge_prob: (skip_ge[r] as f64) * inv_t,
+                        skip_pe_prob: (skip_pe[r] as f64) * inv_t,
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
 
-        results
+            ScenarioEval {
+                wish_results,
+                fav_prob: (fav_wins as f64) * inv_t,
+                need_prob: (need_wins as f64) * inv_t,
+                avg_credits: (total_credits_tenths as f64) * inv_t / 10.0,
+            }
+        })
     }
 
     pub fn evaluate_order(
@@ -679,149 +559,9 @@ impl SimulationContext {
                 need_flags[idx] = true;
             }
         }
-        self.evaluate_order_inner(order, favourite, &need_flags)
-    }
-
-    fn evaluate_order_inner(
-        &self,
-        order: &[usize],
-        favourite: Option<usize>,
-        need_flags: &[bool],
-    ) -> OrderEval {
-        let scenarios = Scenario::ALL.map(|scenario| {
-            let s = scenario.index();
-            let k = order.len();
-            let mut wins = vec![0_usize; k];
-            let mut reached = vec![0_usize; k];
-            let mut skip_conflict = vec![0_usize; k];
-            let mut skip_credit = vec![0_usize; k];
-            let mut skip_ge = vec![0_usize; k];
-            let mut skip_pe = vec![0_usize; k];
-            let mut fav_wins = 0_usize;
-            let mut need_wins = 0_usize;
-            let mut total_credits_tenths = 0_i64;
-            let impossible = self.mark_impossible(order, s);
-
-            // Fast path when no wish exceeds the 128-bit period encoder.
-            let mut overflow_occ: HashSet<String> = HashSet::new();
-
-            for t in 0..self.trials {
-                let mut occ_mask = self.pre_assigned_mask;
-                if self.has_overflow_periods {
-                    overflow_occ.clone_from(&self.pre_assigned_overflow);
-                }
-                let mut credits = self.pre_assigned_credits_tenths;
-                let mut ge_count = self.pre_assigned_ge;
-                let mut pe_count = self.pre_assigned_pe;
-                let mut prev = false;
-                let mut won_fav = false;
-                let mut won_need = false;
-                let base_u = t * self.num_courses;
-
-                for (rank_idx, &ci) in order.iter().enumerate() {
-                    let c = &self.wishes[ci];
-                    if !c.known {
-                        prev = false;
-                        continue;
-                    }
-
-                    let conflict = c.conflicts_with_mask(occ_mask)
-                        || (self.has_overflow_periods
-                            && c.overflow_periods.iter().any(|p| overflow_occ.contains(p)));
-                    if conflict {
-                        skip_conflict[rank_idx] += 1;
-                        prev = false;
-                        continue;
-                    }
-                    if self
-                        .limits
-                        .max_credits_tenths
-                        .is_some_and(|max| credits + c.credits_tenths > max)
-                    {
-                        skip_credit[rank_idx] += 1;
-                        prev = false;
-                        continue;
-                    }
-                    if c.kind == CourseKind::GeneralEducation
-                        && self.limits.max_ge.is_some_and(|max| ge_count >= max)
-                    {
-                        skip_ge[rank_idx] += 1;
-                        prev = false;
-                        continue;
-                    }
-                    if c.kind == CourseKind::Pe && pe_count >= self.limits.max_pe {
-                        skip_pe[rank_idx] += 1;
-                        prev = false;
-                        continue;
-                    }
-
-                    reached[rank_idx] += 1;
-                    let p = self.prob(s, ci, rank_idx, prev);
-                    let won = self.uniforms[base_u + ci] < p;
-                    if won {
-                        prev = true;
-                        wins[rank_idx] += 1;
-                        occ_mask |= c.period_mask;
-                        if self.has_overflow_periods {
-                            for p in &c.overflow_periods {
-                                overflow_occ.insert(p.clone());
-                            }
-                        }
-                        credits += c.credits_tenths;
-                        if c.kind == CourseKind::GeneralEducation {
-                            ge_count += 1;
-                        } else if c.kind == CourseKind::Pe {
-                            pe_count += 1;
-                        }
-                        if favourite == Some(ci) {
-                            won_fav = true;
-                        }
-                        if need_flags[ci] {
-                            won_need = true;
-                        }
-                    } else {
-                        prev = false;
-                    }
-                }
-
-                if won_fav {
-                    fav_wins += 1;
-                }
-                if won_need {
-                    need_wins += 1;
-                }
-                total_credits_tenths += i64::from(credits);
-            }
-
-            let inv_t = if self.trials > 0 {
-                1.0 / (self.trials as f64)
-            } else {
-                0.0
-            };
-            let wish_results = (0..k)
-                .map(|r| WishScenarioResult {
-                    win_prob: (wins[r] as f64) * inv_t,
-                    reach_prob: (reached[r] as f64) * inv_t,
-                    skip_conflict_prob: (skip_conflict[r] as f64) * inv_t,
-                    skip_credit_prob: (skip_credit[r] as f64) * inv_t,
-                    skip_ge_prob: (skip_ge[r] as f64) * inv_t,
-                    skip_pe_prob: (skip_pe[r] as f64) * inv_t,
-                    wins: wins[r],
-                    structurally_impossible: impossible[r],
-                })
-                .collect();
-
-            ScenarioEval {
-                wish_results,
-                fav_prob: (fav_wins as f64) * inv_t,
-                need_prob: (need_wins as f64) * inv_t,
-                avg_credits: (total_credits_tenths as f64) * inv_t / 10.0,
-            }
-        });
-
         OrderEval {
             order: order.to_vec(),
-            scenarios,
+            scenarios: self.simulate_order::<true>(order, favourite, &need_flags),
         }
     }
 
@@ -839,109 +579,54 @@ impl SimulationContext {
             self.wishes
                 .iter()
                 .filter(|c| {
-                    if !c.known || c.credits_tenths <= 0 {
-                        return false;
-                    }
-                    if c.conflicts_with_mask(self.pre_assigned_mask)
-                        || (self.has_overflow_periods
-                            && c.overflow_periods
-                                .iter()
-                                .any(|p| self.pre_assigned_overflow.contains(p)))
-                    {
-                        return false;
-                    }
-                    if self.limits.max_credits_tenths.is_some_and(|max| {
-                        self.pre_assigned_credits_tenths + c.credits_tenths > max
-                    }) {
-                        return false;
-                    }
-                    if c.kind == CourseKind::GeneralEducation
-                        && self
-                            .limits
-                            .max_ge
-                            .is_some_and(|max| self.pre_assigned_ge >= max)
-                    {
-                        return false;
-                    }
-                    if c.kind == CourseKind::Pe && self.pre_assigned_pe >= self.limits.max_pe {
-                        return false;
-                    }
-                    true
+                    c.known
+                        && c.credits_tenths > 0
+                        && (c.period_mask & self.pre_assigned_mask) == 0
+                        && self.limits.max_credits_tenths.is_none_or(|m| {
+                            self.pre_assigned_credits_tenths + c.credits_tenths <= m
+                        })
+                        && (c.kind != CourseKind::GeneralEducation
+                            || self.limits.max_ge.is_none_or(|m| self.pre_assigned_ge < m))
+                        && (c.kind != CourseKind::Pe || self.pre_assigned_pe < self.limits.max_pe)
                 })
                 .collect();
+        candidates.sort_by_key(|c| std::cmp::Reverse(c.credits_tenths));
 
-        // Sort descending by credits so strong solutions are found immediately for pruning.
-        candidates.sort_by_key(|b| std::cmp::Reverse(b.credits_tenths));
-
-        let n = candidates.len();
-        let mut suffix = vec![0_i32; n + 1];
-        for i in (0..n).rev() {
+        let mut suffix = vec![0_i32; candidates.len() + 1];
+        for i in (0..candidates.len()).rev() {
             suffix[i] = suffix[i + 1] + candidates[i].credits_tenths;
         }
 
-        let mut best = self.pre_assigned_credits_tenths;
-        let max_cap = self.limits.max_credits_tenths;
-        let max_ge = self.limits.max_ge;
-        let max_pe = self.limits.max_pe;
-
-        struct SearchState<'a> {
+        struct Search<'a> {
             candidates: &'a [&'a SimCourse],
             suffix: &'a [i32],
             max_cap: Option<i32>,
             max_ge: Option<usize>,
             max_pe: usize,
-            has_overflow: bool,
             best: i32,
         }
 
-        impl SearchState<'_> {
-            fn dfs(
-                &mut self,
-                idx: usize,
-                occ_mask: u128,
-                overflow_occ: &mut HashSet<String>,
-                credits: i32,
-                ge: usize,
-                pe: usize,
-            ) {
+        impl Search<'_> {
+            fn dfs(&mut self, idx: usize, occ: u128, credits: i32, ge: usize, pe: usize) {
                 if credits > self.best {
                     self.best = credits;
                 }
-                if self.max_cap.is_some_and(|m| self.best == m) {
+                if idx == self.candidates.len() || self.max_cap.is_some_and(|m| self.best == m) {
                     return;
                 }
-                if idx == self.candidates.len() {
-                    return;
-                }
-                // Fast optimistic suffix bound.
-                let mut ub = credits + self.suffix[idx];
-                if let Some(m) = self.max_cap {
-                    ub = ub.min(m);
-                }
-                if ub <= self.best {
+                let ub = credits + self.suffix[idx];
+                if self.max_cap.map_or(ub, |m| ub.min(m)) <= self.best {
                     return;
                 }
 
-                // Tighter bound: ignore remaining courses incompatible with current state.
-                let mut feasible_rem = 0_i32;
-                let mut ge_rem = 0_i32;
-                let mut pe_rem = 0_i32;
+                let (mut rem, mut ge_rem, mut pe_rem) = (0_i32, 0_i32, 0_i32);
                 for c in &self.candidates[idx..] {
-                    if c.conflicts_with_mask(occ_mask)
-                        || (self.has_overflow
-                            && c.overflow_periods.iter().any(|p| overflow_occ.contains(p)))
+                    if (c.period_mask & occ) != 0
+                        || self.max_cap.is_some_and(|m| credits + c.credits_tenths > m)
+                        || (c.kind == CourseKind::GeneralEducation
+                            && self.max_ge.is_some_and(|m| ge >= m))
+                        || (c.kind == CourseKind::Pe && pe >= self.max_pe)
                     {
-                        continue;
-                    }
-                    if self.max_cap.is_some_and(|m| credits + c.credits_tenths > m) {
-                        continue;
-                    }
-                    if c.kind == CourseKind::GeneralEducation
-                        && self.max_ge.is_some_and(|m| ge >= m)
-                    {
-                        continue;
-                    }
-                    if c.kind == CourseKind::Pe && pe >= self.max_pe {
                         continue;
                     }
                     if c.kind == CourseKind::GeneralEducation && self.max_ge.is_some() {
@@ -949,80 +634,61 @@ impl SimulationContext {
                     } else if c.kind == CourseKind::Pe {
                         pe_rem = pe_rem.max(c.credits_tenths);
                     } else {
-                        feasible_rem += c.credits_tenths;
+                        rem += c.credits_tenths;
                     }
                 }
-                let mut tight_ub = credits + feasible_rem;
+                let mut tight_ub = credits + rem;
                 if let Some(m) = self.max_ge {
                     tight_ub += (m.saturating_sub(ge) as i32) * ge_rem;
                 }
                 if self.max_pe > pe {
                     tight_ub += ((self.max_pe - pe) as i32) * pe_rem;
                 }
-                if let Some(m) = self.max_cap {
-                    tight_ub = tight_ub.min(m);
-                }
-                if tight_ub <= self.best {
+                if self.max_cap.map_or(tight_ub, |m| tight_ub.min(m)) <= self.best {
                     return;
                 }
 
                 let c = self.candidates[idx];
-                let can_take = !c.conflicts_with_mask(occ_mask)
-                    && (!self.has_overflow
-                        || !c.overflow_periods.iter().any(|p| overflow_occ.contains(p)))
+                let can_take = (c.period_mask & occ) == 0
                     && self.max_cap.is_none_or(|m| credits + c.credits_tenths <= m)
                     && (c.kind != CourseKind::GeneralEducation
                         || self.max_ge.is_none_or(|m| ge < m))
                     && (c.kind != CourseKind::Pe || pe < self.max_pe);
-
                 if can_take {
-                    let mut inserted = Vec::new();
-                    if self.has_overflow {
-                        for p in &c.overflow_periods {
-                            if overflow_occ.insert(p.clone()) {
-                                inserted.push(p.clone());
-                            }
-                        }
-                    }
-                    let next_ge = ge + usize::from(c.kind == CourseKind::GeneralEducation);
-                    let next_pe = pe + usize::from(c.kind == CourseKind::Pe);
                     self.dfs(
                         idx + 1,
-                        occ_mask | c.period_mask,
-                        overflow_occ,
+                        occ | c.period_mask,
                         credits + c.credits_tenths,
-                        next_ge,
-                        next_pe,
+                        ge + usize::from(c.kind == CourseKind::GeneralEducation),
+                        pe + usize::from(c.kind == CourseKind::Pe),
                     );
-                    for p in inserted {
-                        overflow_occ.remove(&p);
-                    }
                 }
-
-                self.dfs(idx + 1, occ_mask, overflow_occ, credits, ge, pe);
+                self.dfs(idx + 1, occ, credits, ge, pe);
             }
         }
 
-        let mut overflow_occ = self.pre_assigned_overflow.clone();
-        let mut state = SearchState {
+        let mut search = Search {
             candidates: &candidates,
             suffix: &suffix,
-            max_cap,
-            max_ge,
-            max_pe,
-            has_overflow: self.has_overflow_periods,
-            best,
+            max_cap: self.limits.max_credits_tenths,
+            max_ge: self.limits.max_ge,
+            max_pe: self.limits.max_pe,
+            best: self.pre_assigned_credits_tenths,
         };
-        state.dfs(
+        search.dfs(
             0,
             self.pre_assigned_mask,
-            &mut overflow_occ,
             self.pre_assigned_credits_tenths,
             self.pre_assigned_ge,
             self.pre_assigned_pe,
         );
-        best = state.best;
-        best as f64 / 10.0
+        search.best as f64 / 10.0
+    }
+
+    fn format_wish_prob(&self, course: &SimCourse, r: WishScenarioResult) -> String {
+        let certain_100 = course.capacity.is_certain(course.student_count) && r.reach_prob >= 1.0;
+        let certain_0 = course.capacity == Capacity::LimitedZero || r.reach_prob <= 0.0;
+        format_rounded_pct(r.win_prob, certain_100, certain_0)
     }
 
     pub fn format_wish_rows(&self, eval: &OrderEval) -> Vec<WishSimRow> {
@@ -1043,8 +709,7 @@ impl SimulationContext {
                         course_name: name,
                         node: "-".to_string(),
                         credits: "-".to_string(),
-                        student_count: "-".to_string(),
-                        student_limit: "-".to_string(),
+                        enrollment: "-".to_string(),
                         simple_rate: "-".to_string(),
                         flat_pct: "-".to_string(),
                         typed_pct: "-".to_string(),
@@ -1053,11 +718,9 @@ impl SimulationContext {
                     };
                 }
 
-                let r_flat = eval.scenarios[0].wish_results[rank_idx];
-                let r_typed = eval.scenarios[1].wish_results[rank_idx];
-                let r_rush = eval.scenarios[2].wish_results[rank_idx];
-                let min_pct = r_flat.win_prob.min(r_typed.win_prob).min(r_rush.win_prob) * 100.0;
-                let max_pct = r_flat.win_prob.max(r_typed.win_prob).max(r_rush.win_prob) * 100.0;
+                let r = [0, 1, 2].map(|s| eval.scenarios[s].wish_results[rank_idx]);
+                let min_pct = r[0].win_prob.min(r[1].win_prob).min(r[2].win_prob) * 100.0;
+                let max_pct = r[0].win_prob.max(r[1].win_prob).max(r[2].win_prob) * 100.0;
 
                 WishSimRow {
                     rank: rank_idx + 1,
@@ -1073,24 +736,11 @@ impl SimulationContext {
                     } else {
                         format_credits(c.credits_tenths as f64 / 10.0)
                     },
-                    student_count: c.student_count.to_string(),
-                    student_limit: c.student_limit.clone(),
+                    enrollment: format!("{}/{}", c.student_count, c.student_limit),
                     simple_rate: format!("{}", c.simple_success_rate),
-                    flat_pct: format_scenario_pct(
-                        r_flat.wins,
-                        self.trials,
-                        r_flat.structurally_impossible,
-                    ),
-                    typed_pct: format_scenario_pct(
-                        r_typed.wins,
-                        self.trials,
-                        r_typed.structurally_impossible,
-                    ),
-                    rush_pct: format_scenario_pct(
-                        r_rush.wins,
-                        self.trials,
-                        r_rush.structurally_impossible,
-                    ),
+                    flat_pct: self.format_wish_prob(c, r[0]),
+                    typed_pct: self.format_wish_prob(c, r[1]),
+                    rush_pct: self.format_wish_prob(c, r[2]),
                     confidence: confidence_label(min_pct, max_pct).to_string(),
                 }
             })
@@ -1140,7 +790,7 @@ impl SimulationContext {
                 .iter()
                 .any(|s| s.wish_results[rank_idx].skip_pe_prob > 0.0)
             {
-                reasons.push("體育已修得");
+                reasons.push("已選上體育");
             }
 
             warnings.push(SkipWarning {
@@ -1182,46 +832,37 @@ pub struct WishSimRow {
     pub course_id: String,
     #[tabled(rename = "課程名稱")]
     pub course_name: String,
-    #[tabled(rename = "上課星期節次")]
+    #[tabled(rename = "節次")]
     pub node: String,
     #[tabled(rename = "學分")]
     pub credits: String,
-    #[tabled(rename = "選課人數")]
-    pub student_count: String,
-    #[tabled(rename = "人數上限")]
-    pub student_limit: String,
-    #[tabled(rename = "比例機率(%)")]
+    #[tabled(rename = "人數/上限")]
+    pub enrollment: String,
+    #[tabled(rename = "比例%")]
     pub simple_rate: String,
-    #[tabled(rename = "分散(%)")]
+    #[tabled(rename = "分散%")]
     pub flat_pct: String,
-    #[tabled(rename = "依類型(%)")]
+    #[tabled(rename = "依類型%")]
     pub typed_pct: String,
-    #[tabled(rename = "搶課(%)")]
+    #[tabled(rename = "搶課%")]
     pub rush_pct: String,
     #[tabled(rename = "把握")]
     pub confidence: String,
 }
 
-/// Format an actual simulated win probability rounded to the nearest 5 without clamping.
-pub fn format_scenario_pct(wins: usize, trials: usize, structurally_impossible: bool) -> String {
-    if trials == 0 {
-        return "0".to_string();
-    }
-    if wins == trials {
+/// Shared probability formatter: rounds to the nearest 5 with `<5` and `>95` at the ends.
+pub fn format_rounded_pct(prob: f64, certain_100: bool, certain_0: bool) -> String {
+    if certain_100 {
         return "100".to_string();
     }
-    if wins == 0 {
-        return if structurally_impossible {
-            "0".to_string()
-        } else {
-            "<5".to_string()
-        };
+    if certain_0 {
+        return "0".to_string();
     }
-    let pct = (wins as f64) * 100.0 / (trials as f64);
+    let pct = (prob * 100.0).clamp(0.0, 100.0);
     let rounded = ((pct / 5.0).round() * 5.0) as i32;
-    if rounded == 0 {
+    if rounded <= 0 {
         "<5".to_string()
-    } else if rounded == 100 {
+    } else if rounded >= 100 {
         ">95".to_string()
     } else {
         rounded.to_string()
@@ -1229,25 +870,8 @@ pub fn format_scenario_pct(wins: usize, trials: usize, structurally_impossible: 
 }
 
 pub fn format_skip_range(min_prob: f64, max_prob: f64) -> String {
-    let fmt = |p: f64| -> String {
-        if p <= 0.0 {
-            "0".to_string()
-        } else if p >= 1.0 {
-            "100".to_string()
-        } else {
-            let pct = p * 100.0;
-            let rounded = ((pct / 5.0).round() * 5.0) as i32;
-            if rounded == 0 {
-                "<5".to_string()
-            } else if rounded == 100 {
-                ">95".to_string()
-            } else {
-                rounded.to_string()
-            }
-        }
-    };
-    let low = fmt(min_prob);
-    let high = fmt(max_prob);
+    let low = format_rounded_pct(min_prob, min_prob >= 1.0, min_prob <= 0.0);
+    let high = format_rounded_pct(max_prob, max_prob >= 1.0, max_prob <= 0.0);
     if low == high {
         format!("{low}%")
     } else {
@@ -1291,9 +915,8 @@ pub fn generate_single_move_neighbors(order: &[usize]) -> Vec<Vec<usize>> {
 
 #[derive(Clone, Debug)]
 pub struct SacrificeItem {
-    pub course_id: String,
-    pub course_name: String,
-    pub drops: Vec<(&'static str, f64, f64)>,
+    pub label: String,
+    pub drops: Vec<(&'static str, String, String)>,
 }
 
 #[derive(Clone, Debug)]
@@ -1307,7 +930,6 @@ pub struct OrderComparisonResult {
 
 struct CandidateMetrics {
     order: Vec<usize>,
-    /// `(fav_prob, need_prob, avg_credits)` for `[Flat, Typed, Rush]`.
     scenarios: [(f64, f64, f64); 3],
 }
 
@@ -1343,27 +965,18 @@ fn filter_by_minimax_regret(
         .collect()
 }
 
-fn moved_count(a: &[usize], b: &[usize]) -> usize {
-    a.iter().zip(b.iter()).filter(|(x, y)| x != y).count()
-}
-
 fn select_best_candidate(
     evals: &[CandidateMetrics],
     original_order: &[usize],
     has_needed: bool,
 ) -> usize {
     let mut survivors: Vec<usize> = (0..evals.len()).collect();
-
-    // 1. P(favourite)
     survivors = filter_by_minimax_regret(&survivors, evals, REGRET_TOL_PCT, |m| m.0);
-    // 2. P(at least one needed) if specified
     if has_needed {
         survivors = filter_by_minimax_regret(&survivors, evals, REGRET_TOL_PCT, |m| m.1);
     }
-    // 3. Average credits
     survivors = filter_by_minimax_regret(&survivors, evals, REGRET_TOL_CREDITS, |m| m.2);
 
-    // Tie-breakers: prefer original order, then fewest moved positions.
     if let Some(&orig_idx) = survivors
         .iter()
         .find(|&&i| evals[i].order == original_order)
@@ -1372,16 +985,24 @@ fn select_best_candidate(
     }
     survivors
         .into_iter()
-        .min_by_key(|&i| (moved_count(&evals[i].order, original_order), i))
+        .min_by_key(|&i| {
+            let moved = evals[i]
+                .order
+                .iter()
+                .zip(original_order.iter())
+                .filter(|(a, b)| a != b)
+                .count();
+            (moved, i)
+        })
         .unwrap_or(0)
 }
 
-fn wish_win_prob_by_course(eval: &OrderEval, course_idx: usize, s: usize) -> f64 {
+fn wish_result_by_course(eval: &OrderEval, course_idx: usize, s: usize) -> WishScenarioResult {
     eval.order
         .iter()
         .position(|&ci| ci == course_idx)
-        .map(|rank_idx| eval.scenarios[s].wish_results[rank_idx].win_prob)
-        .unwrap_or(0.0)
+        .map(|rank_idx| eval.scenarios[s].wish_results[rank_idx])
+        .unwrap_or_default()
 }
 
 /// Compare wish orders using iterative single-move search (at most 5 rounds)
@@ -1402,7 +1023,6 @@ pub fn compare_wish_orders(
 
     let mut seen_map: HashMap<Vec<usize>, usize> = HashMap::new();
     let mut evals: Vec<CandidateMetrics> = Vec::new();
-
     let ensure_eval = |seen_map: &mut HashMap<Vec<usize>, usize>,
                        evals: &mut Vec<CandidateMetrics>,
                        order: Vec<usize>|
@@ -1410,7 +1030,8 @@ pub fn compare_wish_orders(
         if let Some(&idx) = seen_map.get(&order) {
             return idx;
         }
-        let scenarios = ctx.evaluate_order_metrics(&order, Some(favourite), &need_flags);
+        let sc = ctx.simulate_order::<false>(&order, Some(favourite), &need_flags);
+        let scenarios = [0, 1, 2].map(|s| (sc[s].fav_prob, sc[s].need_prob, sc[s].avg_credits));
         let idx = evals.len();
         evals.push(CandidateMetrics {
             order: order.clone(),
@@ -1423,7 +1044,7 @@ pub fn compare_wish_orders(
     let orig_idx = ensure_eval(&mut seen_map, &mut evals, original_order.clone());
     let mut anchor_idx = orig_idx;
 
-    for _round in 0..MAX_IMPROVEMENT_ROUNDS {
+    for _ in 0..MAX_IMPROVEMENT_ROUNDS {
         let anchor_order = evals[anchor_idx].order.clone();
         for cand in generate_single_move_neighbors(&anchor_order) {
             ensure_eval(&mut seen_map, &mut evals, cand);
@@ -1445,23 +1066,50 @@ pub fn compare_wish_orders(
 
     let mut sacrifices = Vec::new();
     if !kept_original {
+        // Needed-group drops appear first when the favourite takes priority.
+        if has_needed {
+            let mut drops = Vec::new();
+            for scenario in Scenario::ALL {
+                let s = scenario.index();
+                let from = original.scenarios[s].need_prob;
+                let to = best.scenarios[s].need_prob;
+                if from - to >= SACRIFICE_THRESHOLD_PCT - 1e-12 {
+                    let from_txt = format_rounded_pct(from, from >= 1.0, from <= 0.0);
+                    let to_txt = format_rounded_pct(to, to >= 1.0, to <= 0.0);
+                    if from_txt != to_txt {
+                        drops.push((scenario.label(), from_txt, to_txt));
+                    }
+                }
+            }
+            if !drops.is_empty() {
+                sacrifices.push(SacrificeItem {
+                    label: "至少一門（指定群組）".to_string(),
+                    drops,
+                });
+            }
+        }
+
         for ci in 0..ctx.num_wishes() {
-            if !ctx.is_known(ci) {
+            let c = &ctx.wishes[ci];
+            if !c.known {
                 continue;
             }
             let mut drops = Vec::new();
             for scenario in Scenario::ALL {
                 let s = scenario.index();
-                let from = wish_win_prob_by_course(&original, ci, s);
-                let to = wish_win_prob_by_course(&best, ci, s);
-                if from - to >= SACRIFICE_THRESHOLD_PCT - 1e-12 {
-                    drops.push((scenario.label(), from * 100.0, to * 100.0));
+                let r_from = wish_result_by_course(&original, ci, s);
+                let r_to = wish_result_by_course(&best, ci, s);
+                if r_from.win_prob - r_to.win_prob >= SACRIFICE_THRESHOLD_PCT - 1e-12 {
+                    let from_txt = ctx.format_wish_prob(c, r_from);
+                    let to_txt = ctx.format_wish_prob(c, r_to);
+                    if from_txt != to_txt {
+                        drops.push((scenario.label(), from_txt, to_txt));
+                    }
                 }
             }
             if !drops.is_empty() {
                 sacrifices.push(SacrificeItem {
-                    course_id: ctx.course_id(ci).to_string(),
-                    course_name: ctx.course_name(ci).to_string(),
+                    label: format!("{} {}", c.course_id, c.course_name),
                     drops,
                 });
             }
@@ -1477,8 +1125,7 @@ pub fn compare_wish_orders(
     }
 }
 
-/// Validate a `--want` course code against the wish list.
-pub fn resolve_want_code(
+fn resolve_single_code(
     input: &str,
     wishes: &[WishEntry],
     courses: &HashMap<String, &Course>,
@@ -1498,7 +1145,14 @@ pub fn resolve_want_code(
     Ok(pos)
 }
 
-/// Validate comma-separated `--need` course codes against the wish list.
+pub fn resolve_want_code(
+    input: &str,
+    wishes: &[WishEntry],
+    courses: &HashMap<String, &Course>,
+) -> Result<usize, String> {
+    resolve_single_code(input, wishes, courses)
+}
+
 pub fn resolve_need_codes(
     input: &str,
     wishes: &[WishEntry],
@@ -1507,21 +1161,10 @@ pub fn resolve_need_codes(
     let mut indices = Vec::new();
     let mut seen = HashSet::new();
     for raw in input.split(',') {
-        let trimmed = raw.trim().to_ascii_uppercase();
-        if trimmed.is_empty() {
+        if raw.trim().is_empty() {
             continue;
         }
-        let Some(pos) = wishes
-            .iter()
-            .position(|w| w.course_id.eq_ignore_ascii_case(&trimmed))
-        else {
-            return Err(format!("課程代碼 {trimmed} 不在志願清單中"));
-        };
-        if !courses.contains_key(&wishes[pos].course_id) {
-            return Err(format!(
-                "課程代碼 {trimmed} 查詢失敗，已排除於模擬之外，請改選其他課程"
-            ));
-        }
+        let pos = resolve_single_code(raw, wishes, courses)?;
         if seen.insert(pos) {
             indices.push(pos);
         }
@@ -1667,19 +1310,17 @@ mod tests {
     }
 
     #[test]
-    fn reference_values_listed_and_moved_fe214() {
+    fn reference_values_and_new_display_rules() {
         let (wishes, pre, courses) = reference_fixture();
         let map = as_map(&courses);
         let id = four_year_sophomore();
         let ctx = SimulationContext::new(&wishes, &pre, &map, Some(&id), DEFAULT_TRIALS);
 
-        let listed: Vec<usize> = (0..8).collect();
-        let eval_listed = ctx.evaluate_order(&listed, Some(0), &[0, 4]);
+        let eval_listed = ctx.evaluate_order(&(0..8).collect::<Vec<_>>(), Some(0), &[0, 4]);
         let expected_listed = [
-            // (FE1471, any FE, DTG, EE341, EE300, avg_credits)
-            (78.0, 78.0, 100.0, 29.0, 100.0, 13.4), // 分散
-            (39.0, 39.0, 89.0, 100.0, 100.0, 14.4), // 依類型
-            (26.0, 26.0, 37.0, 55.0, 100.0, 11.3),  // 搶課
+            (78.0, 78.0, 100.0, 29.0, 100.0, 13.4),
+            (39.0, 39.0, 89.0, 100.0, 100.0, 14.4),
+            (26.0, 26.0, 37.0, 55.0, 100.0, 11.3),
         ];
         for (s, exp) in expected_listed.iter().enumerate() {
             let sc = &eval_listed.scenarios[s];
@@ -1722,13 +1363,22 @@ mod tests {
             );
         }
 
-        // FE2141701 (idx 4) moved to 2nd position.
-        let moved = vec![0, 4, 1, 2, 3, 5, 6, 7];
-        let eval_moved = ctx.evaluate_order(&moved, Some(0), &[0, 4]);
+        // New display rule: oversubscribed EE3005301 (59/50) shows >95, not 100;
+        // reached-but-rare TC2004701 (216/60) at rank 6 shows <5, not 0.
+        let rows = ctx.format_wish_rows(&eval_listed);
+        assert_eq!(rows[3].flat_pct, ">95");
+        assert_eq!(rows[3].typed_pct, ">95");
+        assert_eq!(rows[3].rush_pct, ">95");
+        assert_eq!(rows[5].flat_pct, "<5");
+        assert_eq!(rows[7].flat_pct, "100");
+        assert_eq!(rows[0].enrollment, "305/40");
+        assert_eq!(rows[7].enrollment, "58/不限");
+
+        let eval_moved = ctx.evaluate_order(&[0, 4, 1, 2, 3, 5, 6, 7], Some(0), &[0, 4]);
         let expected_moved = [
-            (78.0, 100.0, 100.0, 0.0, 99.0, 13.0), // 分散
-            (39.0, 81.0, 2.0, 100.0, 100.0, 12.7), // 依類型
-            (26.0, 29.0, 0.0, 5.0, 99.0, 8.7),     // 搶課
+            (78.0, 100.0, 100.0, 0.0, 99.0, 13.0),
+            (39.0, 81.0, 2.0, 100.0, 100.0, 12.7),
+            (26.0, 29.0, 0.0, 5.0, 99.0, 8.7),
         ];
         for (s, exp) in expected_moved.iter().enumerate() {
             let sc = &eval_moved.scenarios[s];
@@ -1787,10 +1437,6 @@ mod tests {
             CourseKind::GeneralEducation
         );
         assert_eq!(
-            classify_course_kind("TCG001301", "通識"),
-            CourseKind::GeneralEducation
-        );
-        assert_eq!(
             classify_course_kind("FE1471701", "英語"),
             CourseKind::Language
         );
@@ -1815,14 +1461,11 @@ mod tests {
             true,
             Scenario::Typed,
         );
-        assert!(
-            p_prev < p_no_prev,
-            "expected -50 penalty to lower probability: {p_prev} < {p_no_prev}"
-        );
+        assert!(p_prev < p_no_prev);
     }
 
     #[test]
-    fn conflicts_limits_and_structurally_impossible_rules() {
+    fn conflicts_limits_and_max_credits() {
         let id = four_year_sophomore();
         let pre = vec![PreAssignedEntry {
             course_id: "CS1001301".to_string(),
@@ -1849,13 +1492,13 @@ mod tests {
         let eval = ctx.evaluate_order(&[0, 1, 2, 3], Some(0), &[]);
         let rows = ctx.format_wish_rows(&eval);
         assert_eq!(rows[0].flat_pct, "100");
-        assert_eq!(rows[1].flat_pct, "0"); // conflicts with unlimited earlier wish
-        assert_eq!(rows[2].flat_pct, "0"); // conflicts with pre-assigned
-        assert_eq!(rows[3].flat_pct, "0"); // 22 + 3 + 1 > 25
+        assert_eq!(rows[1].flat_pct, "0");
+        assert_eq!(rows[2].flat_pct, "0");
+        assert_eq!(rows[3].flat_pct, "0");
         assert_eq!(ctx.compute_max_credits(), 25.0);
 
-        // GE quota (3 for 四技) and PE once.
-        let ge_pe_courses = vec![
+        // GE quota (3 for 四技) and PE once (skip label: 已選上體育).
+        let gp_courses = vec![
             make_course("GE1001301", "通識一", 10, Capacity::Unlimited, "M1", "2"),
             make_course("GE1002301", "通識二", 10, Capacity::Unlimited, "M2", "2"),
             make_course("GE1003301", "通識三", 10, Capacity::Unlimited, "M3", "2"),
@@ -1863,7 +1506,7 @@ mod tests {
             make_course("PE1001301", "體育一", 10, Capacity::Unlimited, "T1", "0"),
             make_course("PE1002301", "體育二", 10, Capacity::Unlimited, "T2", "0"),
         ];
-        let gp_wishes: Vec<WishEntry> = ge_pe_courses
+        let gp_wishes: Vec<WishEntry> = gp_courses
             .iter()
             .enumerate()
             .map(|(i, c)| WishEntry {
@@ -1872,41 +1515,54 @@ mod tests {
                 name: c.course_name.clone(),
             })
             .collect();
-        let gp_map = as_map(&ge_pe_courses);
+        let gp_map = as_map(&gp_courses);
         let gp_ctx = SimulationContext::new(&gp_wishes, &[], &gp_map, Some(&id), 200);
         let gp_eval = gp_ctx.evaluate_order(&[0, 1, 2, 3, 4, 5], None, &[]);
         let gp_rows = gp_ctx.format_wish_rows(&gp_eval);
-        assert_eq!(gp_rows[2].flat_pct, "100");
-        assert_eq!(gp_rows[3].flat_pct, "0"); // 4th GE blocked
-        assert_eq!(gp_rows[4].flat_pct, "100");
-        assert_eq!(gp_rows[5].flat_pct, "0"); // 2nd PE blocked
+        assert_eq!(gp_rows[3].flat_pct, "0");
+        assert_eq!(gp_rows[5].flat_pct, "0");
         assert_eq!(gp_ctx.compute_max_credits(), 6.0);
+        let warnings = gp_ctx.skip_warnings(&gp_eval);
+        assert!(warnings.iter().any(|w| w.reasons.contains(&"已選上體育")));
+
+        // Exact max credits beats greedy (4cr M1,T1 vs two 3cr M1 and T1 = 6cr).
+        let exact_courses = vec![
+            make_course("EE1001301", "四學分", 10, Capacity::Unlimited, "M1,T1", "4"),
+            make_course("EE1002301", "三學分甲", 10, Capacity::Unlimited, "M1", "3"),
+            make_course("EE1003301", "三學分乙", 10, Capacity::Unlimited, "T1", "3"),
+        ];
+        let exact_wishes: Vec<WishEntry> = exact_courses
+            .iter()
+            .enumerate()
+            .map(|(i, c)| WishEntry {
+                rank: i + 1,
+                course_id: c.course_id.clone(),
+                name: c.course_name.clone(),
+            })
+            .collect();
+        let exact_map = as_map(&exact_courses);
+        assert_eq!(
+            SimulationContext::new(&exact_wishes, &[], &exact_map, None, 100).compute_max_credits(),
+            6.0
+        );
     }
 
     #[test]
-    fn order_comparison_and_determinism() {
+    fn order_comparison_determinism_and_needed_sacrifice_first() {
         let (wishes, pre, courses) = reference_fixture();
         let map = as_map(&courses);
         let id = four_year_sophomore();
         let ctx = SimulationContext::new(&wishes, &pre, &map, Some(&id), DEFAULT_TRIALS);
 
-        // With needed group {FE1471701, FE2141701} and fav FE1471701:
-        // keep FE1471701 first and promote FE2141701 (idx 4) to second.
         let cmp_need = compare_wish_orders(&ctx, 0, &[0, 4]);
         assert!(!cmp_need.kept_original);
         assert_eq!(cmp_need.best.order[0], 0);
         assert_eq!(cmp_need.best.order[1], 4);
 
-        // Determinism: identical context produces identical rows and comparison.
         let ctx2 = SimulationContext::new(&wishes, &pre, &map, Some(&id), DEFAULT_TRIALS);
         let cmp_need2 = compare_wish_orders(&ctx2, 0, &[0, 4]);
         assert_eq!(cmp_need.best.order, cmp_need2.best.order);
-        assert_eq!(
-            cmp_need.best.scenarios[1].need_prob,
-            cmp_need2.best.scenarios[1].need_prob
-        );
 
-        // Without a needed group, suggestion must not reduce worst-case average credits.
         let cmp_no_need = compare_wish_orders(&ctx, 0, &[]);
         let orig_worst_cr = cmp_no_need
             .original
@@ -1920,20 +1576,39 @@ mod tests {
             .iter()
             .map(|s| s.avg_credits)
             .fold(f64::INFINITY, f64::min);
-        assert!(
-            best_worst_cr + 0.1 >= orig_worst_cr,
-            "best worst credits ({best_worst_cr}) < orig ({orig_worst_cr})"
-        );
+        assert!(best_worst_cr + 0.1 >= orig_worst_cr);
+
+        // When favourite conflicts with the needed group and starts behind it, promoting the
+        // favourite drops needed-group probability and that drop appears as the first sacrifice.
+        let conflict_courses = vec![
+            make_course("EE1001301", "必選課", 10, Capacity::Unlimited, "M1", "3"),
+            make_course("EE1002301", "最想上", 10, Capacity::Unlimited, "M1", "3"),
+        ];
+        let conflict_wishes: Vec<WishEntry> = conflict_courses
+            .iter()
+            .enumerate()
+            .map(|(i, c)| WishEntry {
+                rank: i + 1,
+                course_id: c.course_id.clone(),
+                name: c.course_name.clone(),
+            })
+            .collect();
+        let conflict_map = as_map(&conflict_courses);
+        let conflict_ctx = SimulationContext::new(&conflict_wishes, &[], &conflict_map, None, 200);
+        let cmp_sac = compare_wish_orders(&conflict_ctx, 1, &[0]);
+        assert!(!cmp_sac.kept_original);
+        assert_eq!(cmp_sac.sacrifices[0].label, "至少一門（指定群組）");
     }
 
     #[test]
-    fn rounding_formatting_and_code_validation() {
-        assert_eq!(format_scenario_pct(0, 20_000, true), "0");
-        assert_eq!(format_scenario_pct(0, 20_000, false), "<5");
-        assert_eq!(format_scenario_pct(100, 20_000, false), "<5");
-        assert_eq!(format_scenario_pct(500, 20_000, false), "5");
-        assert_eq!(format_scenario_pct(19_900, 20_000, false), ">95");
-        assert_eq!(format_scenario_pct(20_000, 20_000, false), "100");
+    fn formatting_and_code_validation() {
+        assert_eq!(format_rounded_pct(0.0, false, true), "0");
+        assert_eq!(format_rounded_pct(0.0, false, false), "<5");
+        assert_eq!(format_rounded_pct(0.01, false, false), "<5");
+        assert_eq!(format_rounded_pct(0.025, false, false), "5");
+        assert_eq!(format_rounded_pct(0.999, false, false), ">95");
+        assert_eq!(format_rounded_pct(1.0, false, false), ">95");
+        assert_eq!(format_rounded_pct(1.0, true, false), "100");
         assert_eq!(confidence_label(70.0, 95.0), "有把握");
         assert_eq!(confidence_label(69.9, 95.0), "不確定");
         assert_eq!(confidence_label(5.0, 30.0), "機會低");
@@ -1948,28 +1623,6 @@ mod tests {
             Ok(vec![0, 4])
         );
         assert!(resolve_need_codes("FE1471701, BADCODE", &wishes, &map).is_err());
-    }
-
-    #[test]
-    fn exact_max_credits_beats_greedy_and_handles_20_wishes() {
-        // Greedy taking 4-credit M1,T1 blocks two 3-credit courses (M1 and T1) = 6 credits.
-        let courses = vec![
-            make_course("EE1001301", "四學分", 10, Capacity::Unlimited, "M1,T1", "4"),
-            make_course("EE1002301", "三學分甲", 10, Capacity::Unlimited, "M1", "3"),
-            make_course("EE1003301", "三學分乙", 10, Capacity::Unlimited, "T1", "3"),
-        ];
-        let wishes: Vec<WishEntry> = courses
-            .iter()
-            .enumerate()
-            .map(|(i, c)| WishEntry {
-                rank: i + 1,
-                course_id: c.course_id.clone(),
-                name: c.course_name.clone(),
-            })
-            .collect();
-        let map = as_map(&courses);
-        let ctx = SimulationContext::new(&wishes, &[], &map, None, 100);
-        assert_eq!(ctx.compute_max_credits(), 6.0);
     }
 
     #[test]

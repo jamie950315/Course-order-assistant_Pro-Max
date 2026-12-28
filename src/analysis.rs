@@ -244,15 +244,13 @@ pub struct WishCourseRow {
     pub course_id: String,
     #[tabled(rename = "課程名稱")]
     pub course_name: String,
-    #[tabled(rename = "上課星期節次")]
+    #[tabled(rename = "節次")]
     pub node: String,
     #[tabled(rename = "學分")]
     pub course_times: String,
-    #[tabled(rename = "選課人數")]
-    pub student_count: String,
-    #[tabled(rename = "人數上限")]
-    pub student_limit: String,
-    #[tabled(rename = "比例機率(%)")]
+    #[tabled(rename = "人數/上限")]
+    pub enrollment: String,
+    #[tabled(rename = "比例%")]
     pub success_rate: String,
 }
 
@@ -274,8 +272,7 @@ impl WishCourseRow {
             course_name: course.course_name.clone(),
             node,
             course_times,
-            student_count: course.student_count.to_string(),
-            student_limit: course.student_limit.clone(),
+            enrollment: format!("{}/{}", course.student_count, course.student_limit),
             success_rate: format!("{}", course.success_rate),
         }
     }
@@ -293,8 +290,7 @@ impl WishCourseRow {
             course_name,
             node: "-".to_string(),
             course_times: "-".to_string(),
-            student_count: "-".to_string(),
-            student_limit: "-".to_string(),
+            enrollment: "-".to_string(),
             success_rate: "-".to_string(),
         }
     }
@@ -595,16 +591,6 @@ pub fn find_conflicts(
     pairs
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct CreditSummary {
-    pub pre_assigned_credits: f64,
-    pub wish_credits: f64,
-    pub total_credits: f64,
-    pub skipped_conflicts: Vec<String>,
-    pub missing_courses: Vec<String>,
-    pub unparseable_credits: Vec<String>,
-}
-
 pub fn parse_credit(raw: &str) -> Option<f64> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -623,66 +609,6 @@ pub fn format_credits(credits: f64) -> String {
         format!("{:.0}", credits.round())
     } else {
         format!("{credits:.1}")
-    }
-}
-
-/// Best-case credits if every wish is won in rank order with conflicting ones skipped,
-/// combined with pre-assigned courses.
-pub fn compute_best_case_credits(
-    pre_assigned: &[PreAssignedEntry],
-    wishes: &[WishEntry],
-    courses: &HashMap<String, &Course>,
-) -> CreditSummary {
-    let mut occupied: HashSet<String> = HashSet::new();
-    let mut pre_assigned_credits = 0.0;
-    let mut wish_credits = 0.0;
-    let mut skipped_conflicts = Vec::new();
-    let mut missing_courses = Vec::new();
-    let mut unparseable_credits = Vec::new();
-
-    for pre in pre_assigned {
-        let Some(course) = courses.get(&pre.course_id) else {
-            missing_courses.push(format!("已預排 {}", pre.course_id));
-            continue;
-        };
-        match parse_credit(&course.course_times) {
-            Some(c) => pre_assigned_credits += c,
-            None => unparseable_credits.push(pre.course_id.clone()),
-        }
-        for period in parse_periods(&course.node) {
-            occupied.insert(period);
-        }
-    }
-
-    for wish in wishes {
-        let Some(course) = courses.get(&wish.course_id) else {
-            missing_courses.push(format!("志願 {} {}", wish.rank, wish.course_id));
-            continue;
-        };
-        let periods = parse_periods(&course.node);
-        if periods.iter().any(|p| occupied.contains(p)) {
-            skipped_conflicts.push(format!(
-                "志願 {} {} {}",
-                wish.rank, wish.course_id, course.course_name
-            ));
-            continue;
-        }
-        match parse_credit(&course.course_times) {
-            Some(c) => wish_credits += c,
-            None => unparseable_credits.push(wish.course_id.clone()),
-        }
-        for period in periods {
-            occupied.insert(period);
-        }
-    }
-
-    CreditSummary {
-        pre_assigned_credits,
-        wish_credits,
-        total_credits: pre_assigned_credits + wish_credits,
-        skipped_conflicts,
-        missing_courses,
-        unparseable_credits,
     }
 }
 
@@ -1023,13 +949,6 @@ mod tests {
         assert_eq!(conflicts[0].shared_periods, vec!["M4"]);
         assert_eq!(conflicts[1].shared_periods, vec!["WA"]);
 
-        let summary = compute_best_case_credits(&pre, &wishes, &map);
-        // Pre (3) + W1 (2) + W3 (3) = 8; W2 conflicts with W1, W4 conflicts with Pre.
-        assert_eq!(summary.pre_assigned_credits, 3.0);
-        assert_eq!(summary.wish_credits, 5.0);
-        assert_eq!(summary.total_credits, 8.0);
-        assert_eq!(summary.skipped_conflicts.len(), 2);
-
         let soph = StudentIdentity {
             program_type: "四技".to_string(),
             department: "資訊工程系".to_string(),
@@ -1129,8 +1048,7 @@ mod tests {
         assert_eq!(row.rank, 2);
         assert_eq!(row.course_id, "EE9999301");
         assert!(row.course_name.contains("查詢失敗"));
-        assert_eq!(row.student_count, "-");
-        assert_eq!(row.student_limit, "-");
+        assert_eq!(row.enrollment, "-");
         assert_eq!(row.success_rate, "-");
 
         let unnamed = WishEntry {
