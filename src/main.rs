@@ -26,7 +26,7 @@ pub mod core;
 mod dependency_tests;
 pub mod model;
 use analysis::{
-    ConflictItem, SelectionPhase, WishCourseRow, compute_best_case_credits, credit_limit_note,
+    ConflictItem, SelectionPhase, build_wish_rows, compute_best_case_credits, credit_limit_note,
     find_conflicts, find_order_advice, format_credits, format_vacancy_message,
     parse_course_page_html,
 };
@@ -789,14 +789,8 @@ async fn run_original_analysis(
             .collect();
         let show_estimate = phase == SelectionPhase::Preregistration;
 
-        let wish_rows: Vec<WishCourseRow> = page
-            .wishes
-            .iter()
-            .map(|w| match course_map.get(&w.course_id) {
-                Some(course) => WishCourseRow::from_course(w.rank, course, show_estimate),
-                None => WishCourseRow::failed(w),
-            })
-            .collect();
+        let wish_rows =
+            build_wish_rows(&page.wishes, &page.pre_assigned, &course_map, show_estimate);
 
         let mut table = Table::new(&wish_rows);
         if !show_estimate {
@@ -816,9 +810,14 @@ async fn run_original_analysis(
         println!("- 「比例機率(%)」是未考慮志願順序的單純比例估算。");
         if show_estimate {
             println!(
-                "- 對手志願序不公開，「志願序估計(%)」是依三種假設情境（1–6 志願均勻、1–4 志願均勻、多數人集中填在前幾志願）計算的區間，僅供參考。"
+                "- 對手志願序不公開，「志願序估計」假設三種志願分布（1–6 志願均勻、1–4 志願均勻、多數人集中填在前幾志願）；選課人數達上限 2 倍以上時，另納入全部對手都填第 1 志願的情境。"
             );
-            println!("- 此估計未計入你自己的衝堂結果（較高志願中選導致較低志願略過）。");
+            println!(
+                "- 同志願序另依「前一志願中選則扣 50 分」規則，假設同序對手中 30%–70% 剛中選前一志願。"
+            );
+            println!(
+                "- 把握程度依未四捨五入數值分類（下限 70% 以上為「有把握」、上限 30% 以下為「機會低」，其餘為「不確定」），數值四捨五入至 5%；因無公開資料，未計入對手的衝堂與退選，僅供參考。"
+            );
         }
 
         if !page.pre_assigned.is_empty() {
